@@ -7,7 +7,9 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.animation.core.Animatable
@@ -16,6 +18,7 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.focusable
@@ -23,6 +26,8 @@ import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.waitForUpOrCancellation
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -54,6 +59,7 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.State
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
@@ -114,6 +120,7 @@ import androidx.tv.material3.Border
 import androidx.tv.material3.LocalContentColor
 import androidx.tv.material3.Text
 import com.fnmusic.tv.AuthenticatedAppDependencies
+import com.fnmusic.tv.CarUiPreferences
 import com.fnmusic.tv.NowPlayingPresentation
 import com.fnmusic.tv.NowPlayingResourceState
 import com.fnmusic.tv.decodeArtwork
@@ -161,6 +168,279 @@ private const val FULL_CATALOG_PAGE_SIZE = 12
 
 @Composable
 internal fun AuthenticatedApp(
+    container: AuthenticatedAppDependencies,
+    session: SessionState.SignedIn,
+    playback: PlaybackUiState,
+    onExitApplication: () -> Unit,
+) {
+    if (LocalIsCarDevice.current) {
+        CarThreeScreenApp(container, session, playback, onExitApplication)
+    } else {
+        LegacyAuthenticatedApp(container, session, playback, onExitApplication)
+    }
+}
+
+/** 车机模式：正在播放 / 全部歌曲 / 我的 三屏横向分页。 */
+@Composable
+private fun CarThreeScreenApp(
+    container: AuthenticatedAppDependencies,
+    session: SessionState.SignedIn,
+    playback: PlaybackUiState,
+    onExitApplication: () -> Unit,
+) {
+    val context = LocalContext.current
+    val carUi = remember(context) { CarUiPreferences(context) }
+    val pagerState = rememberPagerState(initialPage = carUi.lastPage, pageCount = { 3 })
+    val scope = rememberCoroutineScope()
+    val currentPage by remember { derivedStateOf { pagerState.currentPage } }
+    var lastHomeBackAt by remember(session.user.guid) { mutableStateOf(0L) }
+    var overlayStack by remember(session.user.guid) { mutableStateOf(listOf<LibraryRoute>()) }
+    val overlayRoute = overlayStack.lastOrNull()
+    val stateHolder = rememberSaveableStateHolder()
+    val retainedScope = rememberCoroutineScope()
+    val retainedState = remember(session.user.guid, retainedScope) {
+        LibraryRetainedStateStore(retainedScope)
+    }
+    val routeStateLifecycle = remember(session.user.guid) { LibraryRouteStateLifecycle() }
+    val playerVisualContinuity = remember(session.user.guid) { PlayerVisualContinuity() }
+
+    val goPage: (Int) -> Unit = { page ->
+        if (page in 0..2) {
+            scope.launch { pagerState.animateScrollToPage(page) }
+        }
+    }
+    val open: (LibraryRoute) -> Unit = { route -> overlayStack = overlayStack + route }
+    val back: () -> Unit = {
+        if (overlayStack.size > 1) overlayStack = overlayStack.dropLast(1)
+    }
+    val root: (LibraryRoute) -> Unit = { route ->
+        overlayStack = emptyList()
+        val page = when (route) {
+            LibraryRoute.My -> 2
+            LibraryRoute.AllTracks -> 1
+            else -> 0
+        }
+        goPage(page)
+    }
+
+    LaunchedEffect(currentPage) {
+        carUi.lastPage = currentPage
+        lastHomeBackAt = 0L
+    }
+    LaunchedEffect(overlayRoute?.storageKey()) { lastHomeBackAt = 0L }
+    LaunchedEffect(overlayStack) {
+        routeStateLifecycle.update(overlayStack).forEach { removedRoute ->
+            stateHolder.removeState(removedRoute.storageKey())
+            retainedState.remove(removedRoute.retainedStateKeys())
+        }
+        container.updateController.setAutomaticPromptAllowed(overlayRoute == null)
+    }
+    DisposableEffect(container.updateController) {
+        onDispose { container.updateController.setAutomaticPromptAllowed(true) }
+    }
+    BackHandler {
+        when {
+            overlayStack.size > 1 -> back()
+            overlayStack.isNotEmpty() -> overlayStack = emptyList()
+            currentPage != 0 -> goPage(0)
+            else -> {
+                val now = SystemClock.elapsedRealtime()
+                if (isHomeBackConfirmed(lastHomeBackAt, now)) {
+                    lastHomeBackAt = 0L
+                    onExitApplication()
+                } else {
+                    lastHomeBackAt = now
+                    Toast.makeText(context, "再按一次退出", Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+    }
+    LaunchedEffect(playback.error) {
+        val error = playback.error
+        if (error?.requiresSessionVerification == true) {
+            container.authenticatedActions.verifyCurrentSession()
+        }
+        // 网络切换（局域网↔热点/数据）后，旧地址失效会导致媒体源错误（Source error /
+        // UnrecognizedInputFormat）。此时用 FNID 重新解析当前可达端点，自动回退到
+        // P2P/中继，让播放恢复，无需用户手动重新登录。
+        if (error != null && playback.hasMedia) {
+            container.authenticatedActions.reconnectForNetwork()
+        }
+    }
+    // 最近播放：切歌时把当前曲目写入车机偏好；“最近播放”页按写入顺序倒序展示
+    val recentTrackId = playback.queueItems.getOrNull(playback.currentIndex)?.mediaId
+        ?: playback.mediaId.takeIf(String::isNotBlank)
+    val recentPlayKey = recentTrackId.takeIf { playback.hasMedia }
+    LaunchedEffect(recentPlayKey) {
+        if (!recentPlayKey.isNullOrBlank()) carUi.recordTrackPlayed(recentPlayKey)
+    }
+
+    Box(Modifier.fillMaxSize().background(FnColors.Background)) {
+        HorizontalPager(
+            state = pagerState,
+            modifier = Modifier.fillMaxSize(),
+        ) { page ->
+            CompositionLocalProvider(
+                LocalAuthenticatedDependencies provides container,
+                LocalLibraryRetainedState provides retainedState,
+            ) {
+            when (page) {
+                0 -> NowPlayingScreen(
+                    container = container,
+                    playback = playback,
+                    carUi = carUi,
+                    onNavigate = goPage,
+                )
+                1 -> AllSongsScreen(
+                    container = container,
+                    playback = playback,
+                    carUi = carUi,
+                    onNavigate = goPage,
+                )
+                2 -> BrowseMy(
+                    container = container,
+                    session = session,
+                    playback = playback,
+                    onHome = { goPage(0) },
+                    onArtists = { open(LibraryRoute.Artists) },
+                    onAlbums = { open(LibraryRoute.Albums) },
+                    onAllTracks = { open(LibraryRoute.AllTracks) },
+                    onArtist = { open(LibraryRoute.ArtistDetail(it)) },
+                    onAlbum = { open(LibraryRoute.AlbumDetail(it)) },
+                    onSettings = { open(LibraryRoute.Settings) },
+                    onPlayer = { goPage(0) },
+                )
+            }
+            } // CompositionLocalProvider
+        }
+        ThreePageChrome(currentPage = currentPage, onSelect = goPage)
+
+        val route = overlayRoute
+        if (route != null) {
+            AnimatedContent(
+                targetState = route,
+                transitionSpec = { fadeIn(tween(180)) togetherWith fadeOut(tween(180)) },
+                label = "library-overlay-transition",
+                modifier = Modifier.fillMaxSize(),
+            ) { targetRoute ->
+                stateHolder.SaveableStateProvider(targetRoute.storageKey()) {
+                    CompositionLocalProvider(
+                        LocalAuthenticatedDependencies provides container,
+                        LocalLibraryRetainedState provides retainedState,
+                    ) {
+                        Box(Modifier.fillMaxSize().background(FnColors.Background)) {
+                            when (targetRoute) {
+                                LibraryRoute.AllPlaylists -> AllPlaylists(container, onOpen = { open(LibraryRoute.PlaylistDetail(it)) })
+                                is LibraryRoute.PlaylistDetail -> TrackCollection(
+                                    container = container,
+                                    stateKey = "playlist:${targetRoute.playlist.guid.value}:tracks",
+                                    title = targetRoute.playlist.name,
+                                    coverId = targetRoute.playlist.coverId,
+                                    loader = { container.musicRepository.playlistTracks(targetRoute.playlist.guid.value, it) },
+                                    queueSource = { sort -> QueueSource.Playlist(targetRoute.playlist.guid.value, sort) },
+                                    onPlayer = { open(LibraryRoute.Player(it)) },
+                                    detailHeader = TrackDetailHeader(
+                                        kind = "歌单",
+                                        declaredTrackCount = targetRoute.playlist.trackCount,
+                                        onBack = back,
+                                    ),
+                                )
+                                LibraryRoute.Artists -> ArtistGrid(container, onOpen = { open(LibraryRoute.ArtistDetail(it)) })
+                                LibraryRoute.Albums -> AlbumGrid(container, onOpen = { open(LibraryRoute.AlbumDetail(it)) })
+                                LibraryRoute.AllTracks -> TrackCollection(
+                                    container = container,
+                                    stateKey = "all-tracks",
+                                    title = "全部歌曲",
+                                    coverId = null,
+                                    loader = container.musicRepository::allTracks,
+                                    queueSource = QueueSource::LibraryAllTracks,
+                                    onPlayer = { open(LibraryRoute.Player(it)) },
+                                    detailHeader = TrackDetailHeader(
+                                        kind = "音乐库",
+                                        artworkFallback = CollectionArtworkFallback.Collection,
+                                        onBack = back,
+                                    ),
+                                    primaryAction = TrackCollectionPrimaryAction.StartRoam {
+                                        overlayStack = emptyList()
+                                        goPage(0)
+                                    },
+                                )
+                                LibraryRoute.Favorites -> {
+                                    val favoriteState by container.musicRepository.favoriteState.collectAsStateWithLifecycle()
+                                    TrackCollection(
+                                        container = container,
+                                        stateKey = "favorites:tracks",
+                                        title = "收藏",
+                                        loader = container.musicRepository::favoriteTracks,
+                                        queueSource = QueueSource::Favorites,
+                                        onPlayer = { open(LibraryRoute.Player(it)) },
+                                        detailHeader = TrackDetailHeader(
+                                            kind = "收藏",
+                                            artworkFallback = CollectionArtworkFallback.Favorites,
+                                            onBack = back,
+                                        ),
+                                        contentRevision = favoriteState.revision,
+                                        emptyMessage = "还没有收藏歌曲",
+                                    )
+                                }
+                                is LibraryRoute.ArtistDetail -> ArtistDetail(
+                                    container = container,
+                                    artist = targetRoute.artist,
+                                    onBack = back,
+                                    onAlbum = { open(LibraryRoute.AlbumDetail(it)) },
+                                    onPlayer = { open(LibraryRoute.Player(it)) },
+                                )
+                                is LibraryRoute.AlbumDetail -> TrackCollection(
+                                    container = container,
+                                    stateKey = "album:${targetRoute.album.guid.value}:tracks",
+                                    title = targetRoute.album.name,
+                                    subtitle = targetRoute.album.artistName.orEmpty(),
+                                    coverId = targetRoute.album.coverId,
+                                    loader = { container.musicRepository.albumTracks(targetRoute.album.guid.value, it) },
+                                    queueSource = { sort -> QueueSource.Album(targetRoute.album.guid.value, sort) },
+                                    onPlayer = { open(LibraryRoute.Player(it)) },
+                                    detailHeader = TrackDetailHeader(
+                                        kind = "专辑",
+                                        extraMetadata = targetRoute.album.releaseDate,
+                                        declaredTrackCount = targetRoute.album.trackCount,
+                                        onBack = back,
+                                    ),
+                                )
+                                is LibraryRoute.Player -> ImmersivePlayer(
+                                    container = container,
+                                    playback = playback,
+                                    visualContinuity = playerVisualContinuity,
+                                    onExitRoam = {
+                                        if (playback.queueKind != QueueKind.Roam) {
+                                            back()
+                                        } else {
+                                            retainedScope.launch {
+                                                overlayStack = if (container.playbackController.exitRoamDurably()) {
+                                                    overlayStack.dropLast(1)
+                                                } else {
+                                                    emptyList()
+                                                }
+                                            }
+                                        }
+                                    },
+                                )
+                                LibraryRoute.Settings -> SettingsScreen(container)
+                                else -> Unit
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/**
+ * 非车机设备（平板/手机，或车机模式开关未打开）保留原有首页/我的导航。
+ * 三屏分页只在 [LocalIsCarDevice] 为 true 时启用。
+ */
+@Composable
+private fun LegacyAuthenticatedApp(
     container: AuthenticatedAppDependencies,
     session: SessionState.SignedIn,
     playback: PlaybackUiState,
@@ -215,124 +495,172 @@ internal fun AuthenticatedApp(
         }
     }
 
-    stateHolder.SaveableStateProvider(route.storageKey()) {
-        CompositionLocalProvider(
-            LocalAuthenticatedDependencies provides container,
-            LocalLibraryRetainedState provides retainedState,
-        ) {
-            when (route) {
-        LibraryRoute.Home -> BrowseHome(
-            container,
-            playback,
-            onMy = { root(LibraryRoute.My) },
-            onPlaylist = { open(LibraryRoute.PlaylistDetail(it)) },
-            onFavorites = { open(LibraryRoute.Favorites) },
-            onAll = { open(LibraryRoute.AllPlaylists) },
-            onPlayer = { open(LibraryRoute.Player(null)) },
-        )
-        LibraryRoute.My -> BrowseMy(
-            container,
-            session,
-            playback,
-            onHome = { root(LibraryRoute.Home) },
-            onArtists = { open(LibraryRoute.Artists) },
-            onAlbums = { open(LibraryRoute.Albums) },
-            onAllTracks = { open(LibraryRoute.AllTracks) },
-            onArtist = { open(LibraryRoute.ArtistDetail(it)) },
-            onAlbum = { open(LibraryRoute.AlbumDetail(it)) },
-            onSettings = { open(LibraryRoute.Settings) },
-            onPlayer = { open(LibraryRoute.Player(null)) },
-        )
-        LibraryRoute.AllPlaylists -> AllPlaylists(container, onOpen = { open(LibraryRoute.PlaylistDetail(it)) })
-        is LibraryRoute.PlaylistDetail -> TrackCollection(
-            container = container,
-            stateKey = "playlist:${route.playlist.guid.value}:tracks",
-            title = route.playlist.name,
-            coverId = route.playlist.coverId,
-            loader = { container.musicRepository.playlistTracks(route.playlist.guid.value, it) },
-            queueSource = { sort -> QueueSource.Playlist(route.playlist.guid.value, sort) },
-            onPlayer = { open(LibraryRoute.Player(it)) },
-            detailHeader = TrackDetailHeader(
-                kind = "歌单",
-                declaredTrackCount = route.playlist.trackCount,
-                onBack = back,
-            ),
-        )
-        LibraryRoute.Artists -> ArtistGrid(container, onOpen = { open(LibraryRoute.ArtistDetail(it)) })
-        LibraryRoute.Albums -> AlbumGrid(container, onOpen = { open(LibraryRoute.AlbumDetail(it)) })
-        LibraryRoute.AllTracks -> TrackCollection(
-            container = container,
-            stateKey = "all-tracks",
-            title = "全部歌曲",
-            coverId = null,
-            loader = container.musicRepository::allTracks,
-            queueSource = QueueSource::LibraryAllTracks,
-            onPlayer = { open(LibraryRoute.Player(it)) },
-            detailHeader = TrackDetailHeader(
-                kind = "音乐库",
-                artworkFallback = CollectionArtworkFallback.Collection,
-                onBack = back,
-            ),
-            primaryAction = TrackCollectionPrimaryAction.StartRoam {
-                open(LibraryRoute.Player(null))
-            },
-        )
-        LibraryRoute.Favorites -> {
-            val favoriteState by container.musicRepository.favoriteState.collectAsStateWithLifecycle()
-            TrackCollection(
-                container = container,
-                stateKey = "favorites:tracks",
-                title = "收藏",
-                loader = container.musicRepository::favoriteTracks,
-                queueSource = QueueSource::Favorites,
-                onPlayer = { open(LibraryRoute.Player(it)) },
-                detailHeader = TrackDetailHeader(
-                    kind = "收藏",
-                    artworkFallback = CollectionArtworkFallback.Favorites,
-                    onBack = back,
-                ),
-                contentRevision = favoriteState.revision,
-                emptyMessage = "还没有收藏歌曲",
-            )
-        }
-        is LibraryRoute.ArtistDetail -> ArtistDetail(
-            container = container,
-            artist = route.artist,
-            onBack = back,
-            onAlbum = { open(LibraryRoute.AlbumDetail(it)) },
-            onPlayer = { open(LibraryRoute.Player(it)) },
-        )
-        is LibraryRoute.AlbumDetail -> TrackCollection(
-            container = container,
-            stateKey = "album:${route.album.guid.value}:tracks",
-            title = route.album.name,
-            subtitle = route.album.artistName.orEmpty(),
-            coverId = route.album.coverId,
-            loader = { container.musicRepository.albumTracks(route.album.guid.value, it) },
-            queueSource = { sort -> QueueSource.Album(route.album.guid.value, sort) },
-            onPlayer = { open(LibraryRoute.Player(it)) },
-            detailHeader = TrackDetailHeader(
-                kind = "专辑",
-                extraMetadata = route.album.releaseDate,
-                declaredTrackCount = route.album.trackCount,
-                onBack = back,
-            ),
-        )
-        is LibraryRoute.Player -> ImmersivePlayer(
-            container = container,
-            playback = playback,
-            visualContinuity = playerVisualContinuity,
-            onExitRoam = {
-                retainedScope.launch {
-                    stack = if (container.playbackController.exitRoamDurably()) {
-                        stack.dropLast(1) + LibraryRoute.Player(null)
-                    } else {
-                        listOf(LibraryRoute.Home)
+    val handleCarSwipe: (Boolean) -> Unit = { _ ->
+        when {
+            stack.size > 1 && route !is LibraryRoute.Player -> back()
+            route is LibraryRoute.Player -> {
+                if (playback.queueKind != QueueKind.Roam) {
+                    back()
+                } else {
+                    retainedScope.launch {
+                        stack = if (container.playbackController.exitRoamDurably()) {
+                            stack.dropLast(1) + LibraryRoute.Player(null)
+                        } else {
+                            listOf(LibraryRoute.Home)
+                        }
                     }
                 }
+            }
+            route == LibraryRoute.Home -> root(LibraryRoute.My)
+            route == LibraryRoute.My -> root(LibraryRoute.Home)
+        }
+    }
+
+    CarSwipeNavigation(gestureKey = route, onSwipe = handleCarSwipe) {
+        AnimatedContent(
+            targetState = route,
+            transitionSpec = {
+                val fromRoot = initialState == LibraryRoute.Home || initialState == LibraryRoute.My
+                val toRoot = targetState == LibraryRoute.Home || targetState == LibraryRoute.My
+                if (fromRoot && toRoot && initialState != targetState) {
+                    val towardLeft = targetState == LibraryRoute.My
+                    if (towardLeft) {
+                        slideInHorizontally(tween(300)) { fullWidth -> fullWidth } togetherWith
+                            slideOutHorizontally(tween(300)) { fullWidth -> -fullWidth }
+                    } else {
+                        slideInHorizontally(tween(300)) { fullWidth -> -fullWidth } togetherWith
+                            slideOutHorizontally(tween(300)) { fullWidth -> fullWidth }
+                    }
+                } else {
+                    fadeIn(tween(180)) togetherWith fadeOut(tween(180))
+                }
             },
-        )
-                LibraryRoute.Settings -> SettingsScreen(container)
+            label = "library-route-transition",
+        ) { targetRoute ->
+            stateHolder.SaveableStateProvider(targetRoute.storageKey()) {
+                CompositionLocalProvider(
+                    LocalAuthenticatedDependencies provides container,
+                    LocalLibraryRetainedState provides retainedState,
+                ) {
+                    when (targetRoute) {
+                        LibraryRoute.Home -> BrowseHome(
+                            container,
+                            playback,
+                            onMy = { root(LibraryRoute.My) },
+                            onPlaylist = { open(LibraryRoute.PlaylistDetail(it)) },
+                            onFavorites = { open(LibraryRoute.Favorites) },
+                            onAll = { open(LibraryRoute.AllPlaylists) },
+                            onPlayer = { open(LibraryRoute.Player(null)) },
+                        )
+                        LibraryRoute.My -> BrowseMy(
+                            container,
+                            session,
+                            playback,
+                            onHome = { root(LibraryRoute.Home) },
+                            onArtists = { open(LibraryRoute.Artists) },
+                            onAlbums = { open(LibraryRoute.Albums) },
+                            onAllTracks = { open(LibraryRoute.AllTracks) },
+                            onArtist = { open(LibraryRoute.ArtistDetail(it)) },
+                            onAlbum = { open(LibraryRoute.AlbumDetail(it)) },
+                            onSettings = { open(LibraryRoute.Settings) },
+                            onPlayer = { open(LibraryRoute.Player(null)) },
+                        )
+                        LibraryRoute.AllPlaylists -> AllPlaylists(container, onOpen = { open(LibraryRoute.PlaylistDetail(it)) })
+                        is LibraryRoute.PlaylistDetail -> TrackCollection(
+                            container = container,
+                            stateKey = "playlist:${targetRoute.playlist.guid.value}:tracks",
+                            title = targetRoute.playlist.name,
+                            coverId = targetRoute.playlist.coverId,
+                            loader = { container.musicRepository.playlistTracks(targetRoute.playlist.guid.value, it) },
+                            queueSource = { sort -> QueueSource.Playlist(targetRoute.playlist.guid.value, sort) },
+                            onPlayer = { open(LibraryRoute.Player(it)) },
+                            detailHeader = TrackDetailHeader(
+                                kind = "歌单",
+                                declaredTrackCount = targetRoute.playlist.trackCount,
+                                onBack = back,
+                            ),
+                        )
+                        LibraryRoute.Artists -> ArtistGrid(container, onOpen = { open(LibraryRoute.ArtistDetail(it)) })
+                        LibraryRoute.Albums -> AlbumGrid(container, onOpen = { open(LibraryRoute.AlbumDetail(it)) })
+                        LibraryRoute.AllTracks -> TrackCollection(
+                            container = container,
+                            stateKey = "all-tracks",
+                            title = "全部歌曲",
+                            coverId = null,
+                            loader = container.musicRepository::allTracks,
+                            queueSource = QueueSource::LibraryAllTracks,
+                            onPlayer = { open(LibraryRoute.Player(it)) },
+                            detailHeader = TrackDetailHeader(
+                                kind = "音乐库",
+                                artworkFallback = CollectionArtworkFallback.Collection,
+                                onBack = back,
+                            ),
+                            primaryAction = TrackCollectionPrimaryAction.StartRoam {
+                                open(LibraryRoute.Player(null))
+                            },
+                        )
+                        LibraryRoute.Favorites -> {
+                            val favoriteState by container.musicRepository.favoriteState.collectAsStateWithLifecycle()
+                            TrackCollection(
+                                container = container,
+                                stateKey = "favorites:tracks",
+                                title = "收藏",
+                                loader = container.musicRepository::favoriteTracks,
+                                queueSource = QueueSource::Favorites,
+                                onPlayer = { open(LibraryRoute.Player(it)) },
+                                detailHeader = TrackDetailHeader(
+                                    kind = "收藏",
+                                    artworkFallback = CollectionArtworkFallback.Favorites,
+                                    onBack = back,
+                                ),
+                                contentRevision = favoriteState.revision,
+                                emptyMessage = "还没有收藏歌曲",
+                            )
+                        }
+                        is LibraryRoute.ArtistDetail -> ArtistDetail(
+                            container = container,
+                            artist = targetRoute.artist,
+                            onBack = back,
+                            onAlbum = { open(LibraryRoute.AlbumDetail(it)) },
+                            onPlayer = { open(LibraryRoute.Player(it)) },
+                        )
+                        is LibraryRoute.AlbumDetail -> TrackCollection(
+                            container = container,
+                            stateKey = "album:${targetRoute.album.guid.value}:tracks",
+                            title = targetRoute.album.name,
+                            subtitle = targetRoute.album.artistName.orEmpty(),
+                            coverId = targetRoute.album.coverId,
+                            loader = { container.musicRepository.albumTracks(targetRoute.album.guid.value, it) },
+                            queueSource = { sort -> QueueSource.Album(targetRoute.album.guid.value, sort) },
+                            onPlayer = { open(LibraryRoute.Player(it)) },
+                            detailHeader = TrackDetailHeader(
+                                kind = "专辑",
+                                extraMetadata = targetRoute.album.releaseDate,
+                                declaredTrackCount = targetRoute.album.trackCount,
+                                onBack = back,
+                            ),
+                        )
+                        is LibraryRoute.Player -> ImmersivePlayer(
+                            container = container,
+                            playback = playback,
+                            visualContinuity = playerVisualContinuity,
+                            onExitRoam = {
+                                if (playback.queueKind != QueueKind.Roam) {
+                                    back()
+                                } else {
+                                    retainedScope.launch {
+                                        stack = if (container.playbackController.exitRoamDurably()) {
+                                            stack.dropLast(1) + LibraryRoute.Player(null)
+                                        } else {
+                                            listOf(LibraryRoute.Home)
+                                        }
+                                    }
+                                }
+                            },
+                        )
+                        LibraryRoute.Settings -> SettingsScreen(container)
+                    }
+                }
             }
         }
     }
@@ -340,6 +668,7 @@ internal fun AuthenticatedApp(
 
 @Composable
 private fun LibraryTopBar(
+    container: AuthenticatedAppDependencies,
     playback: PlaybackUiState,
     selectedHome: Boolean,
     onHome: () -> Unit,
@@ -351,34 +680,450 @@ private fun LibraryTopBar(
     myTabFocus: FocusRequester,
     contentDownFocus: FocusRequester,
 ) {
-    Row(
-        Modifier.fillMaxWidth().height(70.dp),
-        horizontalArrangement = Arrangement.SpaceBetween,
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        if (playback.hasMedia) {
-            NowPlayingPill(
+    val previousFocus = remember { FocusRequester() }
+    val playPauseFocus = remember { FocusRequester() }
+    val nextFocus = remember { FocusRequester() }
+    val tabsFocus = if (playback.hasMedia) nextFocus else nowPlayingFocus
+    BoxWithConstraints(modifier.fillMaxWidth()) {
+        val playerHeight = if (maxHeight < 520.dp) 232.dp else 286.dp
+        Row(
+            Modifier.fillMaxWidth().height(playerHeight),
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            ImmersiveLyricsPlayer(
+                container = container,
                 playback = playback,
-                onClick = onPlayer,
-                modifier = modifier
+                onOpen = onPlayer,
+                modifier = Modifier.weight(1f),
+                lyricFocus = nowPlayingFocus,
+                previousFocus = previousFocus,
+                playPauseFocus = playPauseFocus,
+                nextFocus = nextFocus,
+                rightFocus = tabsFocus,
+                contentDownFocus = contentDownFocus,
+            )
+            Box(Modifier.align(Alignment.Top)) {
+                SegmentedLibraryTabs(
+                    selectedHome = selectedHome,
+                    playbackAvailable = playback.hasMedia,
+                    homeFocus = homeTabFocus,
+                    myFocus = myTabFocus,
+                    nowPlayingFocus = tabsFocus,
+                    contentDownFocus = contentDownFocus,
+                    onHome = onHome,
+                    onMy = onMy,
+                )
+            }
+        }
+    }
+}
+
+/**
+ * 沉浸式歌词播放器：上方大字歌词舞台，下方紧凑播放控制条。
+ * 首页与「我的」共用，复用现有 NowPlayingPresenter 的歌词数据。
+ */
+@Composable
+private fun ImmersiveLyricsPlayer(
+    container: AuthenticatedAppDependencies,
+    playback: PlaybackUiState,
+    onOpen: () -> Unit,
+    modifier: Modifier = Modifier,
+    lyricFocus: FocusRequester,
+    previousFocus: FocusRequester,
+    playPauseFocus: FocusRequester,
+    nextFocus: FocusRequester,
+    rightFocus: FocusRequester,
+    contentDownFocus: FocusRequester,
+) {
+    val lyrics = rememberLyricsSnapshot(playback.positionMs)
+    val shape = RoundedCornerShape(16.dp)
+    val coverId = playback.coverId
+    var lyricAreaFocused by remember { mutableStateOf(false) }
+    BoxWithConstraints(
+        modifier
+            .fillMaxHeight()
+            .clip(shape)
+            .background(
+                Brush.radialGradient(
+                    colors = listOf(Color(0xFF1B2723), Color(0xFF0F1413)),
+                    radius = 900f,
+                ),
+                shape,
+            )
+            .border(0.75.dp, Color(0xFF303835), shape),
+    ) {
+        val primaryValue = (maxWidth.value / 16f).coerceIn(28f, 46f)
+        val primarySize = primaryValue.sp
+        val secondarySize = (primaryValue * 0.52f).coerceIn(14f, 24f).sp
+        Column(
+            Modifier.fillMaxSize().padding(horizontal = 22.dp, vertical = 14.dp),
+        ) {
+            // 歌词舞台：占据主要空间，始终居中
+            Box(
+                Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(if (lyricAreaFocused) Color(0x14FFFFFF) else Color.Transparent)
+                    .clickable { onOpen() }
+                    .semantics { contentDescription = "打开播放页：${playback.title}" }
                     .focusProperties {
-                        right = homeTabFocus
+                        right = previousFocus
                         down = contentDownFocus
                     }
-                    .focusRequester(nowPlayingFocus),
-            )
-        } else {
-            Spacer(Modifier)
+                    .focusRequester(lyricFocus)
+                    .onFocusChanged { lyricAreaFocused = it.isFocused }
+                    .focusable(),
+                contentAlignment = Alignment.Center,
+            ) {
+                if (!playback.hasMedia) {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        Text("回声台媒体中心", fontSize = 24.sp, fontWeight = FontWeight.Bold)
+                        Spacer(Modifier.height(6.dp))
+                        Text("播放歌曲后，这里会显示同步歌词", color = FnColors.Muted, fontSize = 13.sp)
+                    }
+                } else if (lyrics.hasLyrics) {
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.Center,
+                    ) {
+                        lyrics.previous?.let {
+                            Text(
+                                it,
+                                color = Color.White.copy(alpha = 0.34f),
+                                fontSize = secondarySize,
+                                textAlign = TextAlign.Center,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        Spacer(Modifier.height((primaryValue * 0.18f).dp))
+                        AnimatedContent(
+                            targetState = lyrics.current,
+                            transitionSpec = {
+                                (fadeIn(tween(240)) + slideInVertically(tween(240)) { it / 10 }) togetherWith
+                                    (fadeOut(tween(160)) + slideOutVertically(tween(160)) { -it / 10 })
+                            },
+                            label = "lyric-line",
+                        ) { line ->
+                            Text(
+                                line.ifBlank { playback.title },
+                                color = Color.White,
+                                fontSize = primarySize,
+                                lineHeight = primarySize * 1.18f,
+                                fontWeight = FontWeight.SemiBold,
+                                textAlign = TextAlign.Center,
+                                maxLines = 3,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        Spacer(Modifier.height((primaryValue * 0.18f).dp))
+                        lyrics.next?.let {
+                            Text(
+                                it,
+                                color = Color.White.copy(alpha = 0.46f),
+                                fontSize = secondarySize,
+                                textAlign = TextAlign.Center,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                } else {
+                    // 无歌词时优雅降级为封面 + 曲目信息
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        if (coverId != null) {
+                            RemoteArtwork(
+                                container = container,
+                                coverId = coverId,
+                                variant = CoverVariant.Compact,
+                                modifier = Modifier.size(64.dp).clip(RoundedCornerShape(12.dp)),
+                                shape = RoundedCornerShape(12.dp),
+                                contentScale = ContentScale.Crop,
+                                placeholderContent = { MediaCenterArtworkFallback(playback.title) },
+                            )
+                            Spacer(Modifier.height(10.dp))
+                        } else {
+                            MediaCenterArtworkFallback(playback.title, 64.dp)
+                            Spacer(Modifier.height(10.dp))
+                        }
+                        Text(
+                            playback.title.ifBlank { "正在播放" },
+                            fontSize = (primaryValue * 0.7f).coerceIn(20f, 30f).sp,
+                            fontWeight = FontWeight.Bold,
+                            textAlign = TextAlign.Center,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        if (playback.artist.isNotBlank()) {
+                            Spacer(Modifier.height(4.dp))
+                            Text(
+                                playback.artist,
+                                color = Color.White.copy(alpha = 0.62f),
+                                fontSize = secondarySize,
+                                textAlign = TextAlign.Center,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                }
+            }
+
+            Spacer(Modifier.height(10.dp))
+
+            // 控制条：左曲目 / 中控制 / 右进度
+            Row(
+                Modifier.fillMaxWidth().height(56.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Row(
+                    Modifier
+                        .weight(1f)
+                        .fillMaxHeight()
+                        .clickable { onOpen() },
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    if (coverId != null) {
+                        RemoteArtwork(
+                            container = container,
+                            coverId = coverId,
+                            variant = CoverVariant.Compact,
+                            modifier = Modifier.size(44.dp).clip(RoundedCornerShape(8.dp)),
+                            shape = RoundedCornerShape(8.dp),
+                            contentScale = ContentScale.Crop,
+                            placeholderContent = { MediaCenterArtworkFallback(playback.title, 44.dp) },
+                        )
+                    } else {
+                        MediaCenterArtworkFallback(playback.title, 44.dp)
+                    }
+                    Spacer(Modifier.width(10.dp))
+                    Column(Modifier.weight(1f)) {
+                        Text(
+                            playback.title.ifBlank { "未播放" },
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Text(
+                            playback.artist.ifBlank { if (playback.hasMedia) "未知歌手" else "选择一首歌开始播放" },
+                            color = FnColors.Muted,
+                            fontSize = 11.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+
+                if (playback.hasMedia) {
+                    Spacer(Modifier.width(10.dp))
+                    MediaCenterControl(
+                        symbol = "⏮",
+                        label = "上一曲",
+                        enabled = playback.canPrevious && !playback.roamBusy,
+                        onClick = { container.playbackController.previous() },
+                        focusRequester = previousFocus,
+                        leftFocus = lyricFocus,
+                        rightFocus = playPauseFocus,
+                        size = 42.dp,
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    MediaCenterControl(
+                        symbol = if (playback.isPlaying) "❚❚" else "▶",
+                        label = if (playback.isPlaying) "暂停" else "播放",
+                        enabled = true,
+                        emphasized = true,
+                        onClick = { container.playbackController.playPause() },
+                        focusRequester = playPauseFocus,
+                        leftFocus = previousFocus,
+                        rightFocus = nextFocus,
+                        size = 52.dp,
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    MediaCenterControl(
+                        symbol = "⏭",
+                        label = "下一曲",
+                        enabled = playback.canNext && !playback.roamBusy,
+                        onClick = { container.playbackController.next() },
+                        focusRequester = nextFocus,
+                        leftFocus = playPauseFocus,
+                        rightFocus = rightFocus,
+                        size = 42.dp,
+                    )
+                }
+
+                Spacer(Modifier.width(12.dp))
+                Column(Modifier.weight(1.1f)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            formatPlaybackTime(playback.positionMs),
+                            color = Color.White.copy(alpha = 0.78f),
+                            fontSize = 11.sp,
+                        )
+                        Spacer(Modifier.weight(1f))
+                        Text(
+                            formatPlaybackTime(playback.durationMs),
+                            color = FnColors.Muted,
+                            fontSize = 11.sp,
+                        )
+                    }
+                    Spacer(Modifier.height(6.dp))
+                    val progress = if (playback.durationMs > 0L) {
+                        (playback.positionMs.toFloat() / playback.durationMs).coerceIn(0f, 1f)
+                    } else 0f
+                    Box(
+                        Modifier.fillMaxWidth().height(4.dp).background(Color(0xFF3A4240), CircleShape),
+                    ) {
+                        Box(
+                            Modifier.fillMaxWidth(progress).height(4.dp).background(FnColors.Coral, CircleShape),
+                        )
+                    }
+                }
+            }
         }
-        SegmentedLibraryTabs(
-            selectedHome = selectedHome,
-            playbackAvailable = playback.hasMedia,
-            homeFocus = homeTabFocus,
-            myFocus = myTabFocus,
-            nowPlayingFocus = nowPlayingFocus,
-            contentDownFocus = contentDownFocus,
-            onHome = onHome,
-            onMy = onMy,
+    }
+}
+
+internal data class LyricSnapshot(
+    val previous: String?,
+    val current: String,
+    val next: String?,
+    val hasLyrics: Boolean,
+)
+
+@Composable
+internal fun rememberLyricsSnapshot(positionMs: Long): LyricSnapshot {
+    val presentation by LocalAuthenticatedDependencies.current.nowPlayingPresenter.state
+        .collectAsStateWithLifecycle()
+    val currentLyrics = (presentation?.lyrics as? NowPlayingResourceState.Ready<CurrentLyrics>)?.value
+        ?: return LyricSnapshot(null, "", null, false)
+    val content = currentLyrics.document.content
+    if (content.isBlank()) return LyricSnapshot(null, "", null, false)
+    // 1 秒粒度缓存，避免播放进度每帧都重新解析整首歌词
+    val second = positionMs / 1000L
+    return remember(content, second, currentLyrics.document.offsetMs) {
+        parseLyricsSnapshot(content, currentLyrics.document.offsetMs, positionMs)
+    }
+}
+
+internal fun parseLyricsSnapshot(content: String, offsetMs: Long, positionMs: Long): LyricSnapshot {
+    val stamp = Regex("""\[(\d{1,2}):(\d{2})(?:[.:](\d{1,3}))?]""")
+    val timed = mutableListOf<Pair<Long, String>>()
+    val plain = mutableListOf<String>()
+    content.lineSequence().forEach { raw ->
+        val line = raw.trim()
+        if (line.isEmpty() || line.startsWith("[ti:") || line.startsWith("[ar:") ||
+            line.startsWith("[al:") || line.startsWith("[by:") || line.startsWith("[offset:")
+        ) return@forEach
+        val match = stamp.find(line)
+        if (match != null) {
+            val minutes = match.groupValues[1].toLongOrNull() ?: 0L
+            val seconds = match.groupValues[2].toLongOrNull() ?: 0L
+            val fraction = match.groupValues[3].takeIf { it.isNotBlank() }
+                ?.padEnd(3, '0')?.take(3)?.toLongOrNull() ?: 0L
+            val at = minutes * 60_000L + seconds * 1_000L + fraction
+            val text = line.substringAfter("]").trim()
+            if (text.isNotEmpty()) timed += at to text
+        } else if (!line.startsWith("[")) {
+            plain += line
+        }
+    }
+    if (timed.isEmpty()) {
+        return LyricSnapshot(
+            previous = null,
+            current = plain.getOrNull(0).orEmpty(),
+            next = plain.getOrNull(1),
+            hasLyrics = plain.isNotEmpty(),
+        )
+    }
+    val sorted = timed.sortedBy { it.first }
+    val target = positionMs + offsetMs
+    var index = -1
+    for (i in sorted.indices) {
+        if (sorted[i].first <= target) index = i else break
+    }
+    return LyricSnapshot(
+        previous = if (index > 0) sorted[index - 1].second else null,
+        current = if (index >= 0) sorted[index].second else sorted.first().second,
+        next = sorted.getOrNull(index + 1)?.second,
+        hasLyrics = true,
+    )
+}
+
+internal fun formatPlaybackTime(ms: Long): String {
+    val total = (ms / 1000L).coerceAtLeast(0L)
+    val minutes = total / 60L
+    val seconds = total % 60L
+    return "%d:%02d".format(minutes, seconds)
+}
+
+@Composable
+private fun MediaCenterArtworkFallback(title: String, size: androidx.compose.ui.unit.Dp = 58.dp) {
+    Box(
+        Modifier.size(size).background(Color(0xFF31413D), RoundedCornerShape(9.dp)),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            title.trim().take(1).ifBlank { "音" }.uppercase(),
+            color = FnColors.Teal,
+            fontSize = (size.value * 0.38f).sp,
+            fontWeight = FontWeight.SemiBold,
+        )
+    }
+}
+
+@Composable
+private fun MediaCenterControl(
+    symbol: String,
+    label: String,
+    enabled: Boolean,
+    onClick: () -> Unit,
+    focusRequester: FocusRequester,
+    leftFocus: FocusRequester,
+    rightFocus: FocusRequester,
+    emphasized: Boolean = false,
+    size: androidx.compose.ui.unit.Dp = 42.dp,
+) {
+    val shape = CircleShape
+    var focused by remember { mutableStateOf(false) }
+    val background = when {
+        !enabled -> Color(0xFF262B2A)
+        focused -> if (emphasized) Color(0xFFFF866D) else FnColors.FocusFill
+        emphasized -> FnColors.Coral
+        else -> Color(0xFF2E3533)
+    }
+    Box(
+        modifier = Modifier
+            .size(size)
+            .clip(shape)
+            .background(background, shape)
+            .border(
+                if (focused) 1.5.dp else 0.dp,
+                if (focused) FnColors.Coral else Color.Transparent,
+                shape,
+            )
+            .clickable(enabled = enabled) {
+                android.util.Log.d("FNDEBUG", "media control clicked: $label enabled=$enabled")
+                onClick()
+            }
+            .semantics { contentDescription = label }
+            .focusProperties {
+                left = leftFocus
+                right = rightFocus
+                down = FocusRequester.Cancel
+            }
+            .focusRequester(focusRequester)
+            .onFocusChanged { focused = it.isFocused }
+            .focusable(enabled = enabled),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            symbol,
+            color = if (enabled && (emphasized || focused)) FnColors.Background else FnColors.Text,
+            fontSize = if (emphasized) (size.value * 0.38f).sp else (size.value * 0.36f).sp,
+            fontWeight = FontWeight.Bold,
+            maxLines = 1,
         )
     }
 }
@@ -657,6 +1402,7 @@ private fun BrowseHome(
     }
     Column(Modifier.fillMaxSize().padding(horizontal = 64.dp, vertical = 24.dp)) {
         LibraryTopBar(
+            container = container,
             playback = playback,
             selectedHome = true,
             onHome = {},
@@ -1053,7 +1799,7 @@ internal fun isHomeBackConfirmed(
     currentBackAt - previousBackAt <= windowMs
 
 @Composable
-private fun BrowseMy(
+internal fun BrowseMy(
     container: AuthenticatedAppDependencies,
     session: SessionState.SignedIn,
     playback: PlaybackUiState,
@@ -1121,29 +1867,22 @@ private fun BrowseMy(
             initialFocusRequested = true
         }
     }
+    // 车机模式左侧加 80dp 原生工具栏安全留白（非车机保持原 64dp 对称内边距）。
+    val mySafeStart = if (LocalIsCarDevice.current) CarSafeStart else 64.dp
     Column(
         Modifier
             .fillMaxSize()
-            .padding(horizontal = 64.dp)
+            .padding(start = mySafeStart, end = 64.dp)
             .padding(top = 24.dp),
     ) {
-        LibraryTopBar(
-            playback = playback,
-            selectedHome = false,
-            onHome = onHome,
-            onMy = {},
-            onPlayer = {
-                focusedKey = "now-playing"
-                onPlayer()
-            },
-            modifier = Modifier
-                .then(if (focusedKey == "now-playing") Modifier.focusRequester(contentFocus) else Modifier)
-                .onFocusChanged { if (it.isFocused) focusedKey = "now-playing" },
-            nowPlayingFocus = nowPlayingFocus,
-            homeTabFocus = homeTabFocus,
-            myTabFocus = myTabFocus,
-            contentDownFocus = settingsFocus,
-        )
+        Row(
+            Modifier.fillMaxWidth().height(56.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text("我的", fontSize = 28.sp, fontWeight = FontWeight.Bold)
+            Spacer(Modifier.weight(1f))
+            Text("向左滑动进入歌曲列表", color = FnColors.Muted, fontSize = 13.sp)
+        }
         Spacer(Modifier.height(12.dp))
         ProfileStrip(
             username = session.user.username,
@@ -2777,7 +3516,7 @@ internal fun exactTrackQueueWindow(
     return ExactTrackQueueWindow(items = bounded.items, segments = segments)
 }
 
-private fun isTrackPlayable(track: Track): Boolean =
+internal fun isTrackPlayable(track: Track): Boolean =
     !track.isCue && (track.accessStatus == null || track.accessStatus == 0)
 
 @Composable
@@ -3438,7 +4177,7 @@ private fun RemoteArtwork(
 }
 
 @Composable
-private fun rememberRemoteArtworkBitmap(
+internal fun rememberRemoteArtworkBitmap(
     container: AuthenticatedAppDependencies,
     coverId: String?,
     variant: CoverVariant,

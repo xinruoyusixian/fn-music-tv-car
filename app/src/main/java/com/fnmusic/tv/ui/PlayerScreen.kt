@@ -541,7 +541,7 @@ internal fun Modifier.revealPlayerChromeOnKey(
 }
 
 @Composable
-private fun PlayerBackdrop(targetColor: Color, modifier: Modifier = Modifier) {
+internal fun PlayerBackdrop(targetColor: Color, modifier: Modifier = Modifier) {
     var fromColor by remember { mutableStateOf(targetColor) }
     var toColor by remember { mutableStateOf(targetColor) }
     val progress = remember { Animatable(1f) }
@@ -1019,11 +1019,24 @@ internal fun TvLyrics(
     poster: Boolean,
     modifier: Modifier = Modifier,
     controlsVisible: Boolean = false,
+    fillViewport: Boolean = false,
+    // 车机横屏专用：当前行居中 + 加大字号；默认 false 保持旧播放器行为不变
+    carMode: Boolean = false,
 ) {
+    // 车机模式：大字号 + 当前行定位到视图中部（避免贴顶被导航盖住、下方大片留白）
+    val lyricFontSize = if (carMode) 44.sp else if (poster) 24.sp else 27.sp
+    val lyricLineHeight = if (carMode) 54.sp else if (poster) 29.sp else 32.sp
+    val accentFontSize = if (carMode) 30.sp else if (poster) 19.sp else 21.sp
+    val accentLineHeight = if (carMode) 38.sp else if (poster) 23.sp else 25.sp
+    // 当前行距顶部：车机按歌词区高度居中（1920×720 基准下 225dp 使高亮行落在容器正中），普通模式保持原值
+    val lyricOffset = if (carMode) 225.dp else if (poster) 42.dp else 48.dp
     Box(
         modifier
             .fillMaxWidth()
-            .height(defaultLyricsViewportHeight(poster, controlsVisible))
+            .then(
+                if (fillViewport) Modifier.fillMaxHeight()
+                else Modifier.height(defaultLyricsViewportHeight(poster, controlsVisible))
+            )
             .focusProperties {
                 canFocus = false
                 onEnter = { cancelFocusChange() }
@@ -1036,13 +1049,13 @@ internal fun TvLyrics(
                 val listState = rememberLazyListState()
                 val positionState = rememberUpdatedState(positionMs.coerceIn(0L, Int.MAX_VALUE.toLong()).toInt())
                 val currentPosition = remember { { positionState.value } }
-                androidx.compose.runtime.CompositionLocalProvider(
-                    androidx.compose.material3.LocalTextStyle provides TextStyle(
-                        color = FnColors.Text,
-                        fontSize = if (poster) 20.sp else 23.sp,
-                        lineHeight = if (poster) 24.sp else 27.sp,
-                    ),
-                ) {
+                    androidx.compose.runtime.CompositionLocalProvider(
+                        androidx.compose.material3.LocalTextStyle provides TextStyle(
+                            color = FnColors.Text,
+                            fontSize = if (carMode) lyricFontSize else if (poster) 20.sp else 23.sp,
+                            lineHeight = if (carMode) lyricLineHeight else if (poster) 24.sp else 27.sp,
+                        ),
+                    ) {
                     KaraokeLyricsView(
                         listState = listState,
                         lyrics = lyrics,
@@ -1052,14 +1065,14 @@ internal fun TvLyrics(
                         modifier = Modifier.fillMaxSize().focusProperties { canFocus = false },
                         normalLineTextStyle = TextStyle(
                             color = FnColors.Text,
-                            fontSize = if (poster) 24.sp else 27.sp,
-                            lineHeight = if (poster) 29.sp else 32.sp,
+                            fontSize = lyricFontSize,
+                            lineHeight = lyricLineHeight,
                             fontWeight = FontWeight.Bold,
                         ),
                         accompanimentLineTextStyle = TextStyle(
                             color = FnColors.Text,
-                            fontSize = if (poster) 19.sp else 21.sp,
-                            lineHeight = if (poster) 23.sp else 25.sp,
+                            fontSize = accentFontSize,
+                            lineHeight = accentLineHeight,
                             fontWeight = FontWeight.SemiBold,
                         ),
                         textColor = FnColors.Text,
@@ -1067,8 +1080,10 @@ internal fun TvLyrics(
                         useBlurEffect = false,
                         showTranslation = true,
                         showPhonetic = false,
-                        offset = if (poster) 42.dp else 48.dp,
+                        offset = lyricOffset,
                         keepAliveZone = 0.dp,
+                        centerAlign = carMode,
+                        inactiveScale = if (carMode) 0.82f else 0.98f,
                         breathingDotsDefaults = KaraokeBreathingDotsDefaults(
                             number = 1,
                             size = 0.dp,
@@ -1084,21 +1099,28 @@ internal fun TvLyrics(
                 maxLines = 8,
                 overflow = TextOverflow.Clip,
             )
-            loading -> Text(
-                "歌词加载中",
-                color = FnColors.Text.copy(alpha = 0.4f),
-                fontSize = if (poster) 20.sp else 26.sp,
-            )
-            failed -> Text(
-                "歌词暂时无法加载",
-                color = FnColors.Text.copy(alpha = 0.4f),
-                fontSize = if (poster) 20.sp else 26.sp,
-            )
-            else -> Text(
-                "纯音乐或暂无歌词",
-                color = FnColors.Text.copy(alpha = 0.4f),
-                fontSize = if (poster) 20.sp else 26.sp,
-            )
+            // 车机切歌时歌词会短暂进入加载态，直接留空避免闪现"歌词加载中"；普通设备行为不变。
+            loading -> {
+                if (!carMode) Text(
+                    "歌词加载中",
+                    color = FnColors.Text.copy(alpha = 0.4f),
+                    fontSize = if (poster) 20.sp else 26.sp,
+                )
+            }
+            failed -> {
+                if (!carMode) Text(
+                    "歌词暂时无法加载",
+                    color = FnColors.Text.copy(alpha = 0.4f),
+                    fontSize = if (poster) 20.sp else 26.sp,
+                )
+            }
+            else -> {
+                if (!carMode) Text(
+                    "纯音乐或暂无歌词",
+                    color = FnColors.Text.copy(alpha = 0.4f),
+                    fontSize = if (poster) 20.sp else 26.sp,
+                )
+            }
         }
     }
 }
@@ -1117,7 +1139,7 @@ private data class LyricPositionAnchor(
 )
 
 @Composable
-private fun SmoothLyricProgress(
+internal fun SmoothLyricProgress(
     progress: State<PlaybackProgressState>,
     isPlaying: Boolean,
     identity: NowPlayingIdentity?,
@@ -1917,6 +1939,9 @@ private fun extractArtworkColors(bitmap: Bitmap): ExtractedArtworkColors = runCa
         posterSurface = artworkPosterSurfaceColor(globalSwatches, edgeSwatches),
     )
 }.getOrDefault(fallbackArtworkColors())
+
+/** 复用旧播放器 Palette 逻辑，给车机播放页提供随封面变化的主色。 */
+internal fun artworkAmbienceColor(bitmap: Bitmap): Color = extractArtworkColors(bitmap).ambience
 
 private fun fallbackArtworkColors(): ExtractedArtworkColors {
     val ambience = fallbackAmbienceColor()

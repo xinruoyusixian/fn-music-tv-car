@@ -331,7 +331,8 @@ fun calculateStaticLineLayout(
     canvasWidth: Float,
     lineHeight: Float,
     phoneticHeight: Float,
-    isRtl: Boolean
+    isRtl: Boolean,
+    centerAlign: Boolean = false
 ): List<List<SyllableLayout>> {
     val layoutsByWord = mutableMapOf<Int, MutableList<SyllableLayout>>()
 
@@ -343,11 +344,11 @@ fun calculateStaticLineLayout(
         val rowHeight = lineHeight + if (hasPhoneticInBlock) (phoneticHeight * 0.7f) else 0f
         val rowTopY = lineIndex * rowHeight + if (hasPhoneticInBlock) (phoneticHeight * 0.7f) else 0f
 
-        // 核心逻辑：如果是右对齐，起始点 = 画布宽 - 行宽。否则为 0。
-        val startX = if (isLineRightAligned) {
-            canvasWidth - wrappedLine.totalWidth
-        } else {
-            0f
+        // 核心逻辑：居中时每行在画布内水平居中；否则右对齐 = 画布宽 - 行宽，左对齐 = 0。
+        val startX = when {
+            centerAlign -> (canvasWidth - wrappedLine.totalWidth) / 2f
+            isLineRightAligned -> canvasWidth - wrappedLine.totalWidth
+            else -> 0f
         }
 
         // 下面的逻辑处理 RTL 单词内的排列，保持不变

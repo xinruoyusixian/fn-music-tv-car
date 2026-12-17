@@ -215,9 +215,12 @@ internal fun LoginScreen(
         selectedDraft?.let { ServerUrlNormalizer.editableInput(it.server, it.useHttps) }
             ?: ServerUrlNormalizer.editableInput(savedServer, false)
     }
+    // 凭据一律由用户输入或从登录历史恢复；源码不内置任何 NAS 地址、账号或密码。
+    // 密码不回填、不展示：仅显示"已保存密码"占位，只有用户主动编辑时才把新密码交给 onLogin 保存。
     var server by remember(initialServer, selectedDraft?.profileId) { mutableStateOf(initialServer.address) }
     var username by remember(selectedDraft?.profileId) { mutableStateOf(selectedDraft?.username.orEmpty()) }
     var password by remember { mutableStateOf("") }
+    var passwordEdited by remember { mutableStateOf(false) }
     var accessCode by remember(selectedDraft?.profileId) { mutableStateOf(selectedDraft?.accessCode.orEmpty()) }
     var rememberLogin by remember { mutableStateOf(true) }
     var https by remember(initialServer) { mutableStateOf(initialServer.useHttps) }
@@ -345,6 +348,8 @@ internal fun LoginScreen(
                     value = password,
                     onValueChange = {
                         password = it
+                        passwordEdited = true
+                        selectedProfileId = null
                         hasSavedPassword = false
                     },
                     label = "密码",
@@ -422,10 +427,18 @@ internal fun LoginScreen(
                     submitting = true
                     loginAttempted = true
                     error = null
-                    val submittedPassword = password.toCharArray()
+                    // 未修改密码时优先复用已保存凭据；密码不回填、不展示，
+                    // 只有用户主动编辑密码输入框时才会把新密码交给 onLogin 重新保存。
+                    val savedProfileId = selectedProfileId.takeIf {
+                        !passwordEdited && hasSavedPassword && password.isBlank()
+                    }
+                    val submittedPassword = when {
+                        savedProfileId != null -> charArrayOf()
+                        else -> password.toCharArray()
+                    }
                     val submittedAccessCode = accessCode.toCharArray()
-                    val savedProfileId = selectedProfileId.takeIf { hasSavedPassword && password.isBlank() }
                     password = ""
+                    passwordEdited = false
                     accessCode = ""
                     scope.launch {
                         runCatching {
@@ -480,6 +493,7 @@ internal fun LoginScreen(
                                 username = draft.username
                                 accessCode = draft.accessCode
                                 password = ""
+                                passwordEdited = false
                                 selectedProfileId = draft.profileId
                                 hasSavedPassword = draft.hasSavedPassword
                                 showServerHistory = false
@@ -552,6 +566,7 @@ internal fun LoginScreen(
                                 server = editable.address
                                 https = editable.useHttps
                                 selectedProfileId = null
+                                passwordEdited = false
                                 hasSavedPassword = false
                                 showServerHistory = false
                             },

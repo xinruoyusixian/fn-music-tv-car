@@ -24,6 +24,9 @@ internal data class StoredLoginProfile(
     val accessCode: String? = null,
     val userToken: String? = null,
     val lastUsedAt: Long,
+    // 原始登录输入（FNID 或直连地址）。切网后用它在后台重新解析局域网/P2P/中继，
+    // 不再依赖 profile.server 里固化的那一个 IP。旧数据为空时回退到 server。
+    val resource: String = "",
 )
 
 @Serializable

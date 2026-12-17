@@ -24,14 +24,19 @@ class AppPreferences(context: Context, private val localStore: LocalStore) {
         namespace = value
         val account = localStore.account(value)
         val migratedNamespace = store.getString(MIGRATED_NAMESPACE, null)
+        // 自动播放与预缓存数量是设备级设置，不随账号切换重置
+        val deviceAutoPlay = store.getBoolean(AUTO_PLAY_ON_START, false)
+        val deviceCacheSongs = store.getInt(FUTURE_CACHE_SONGS, DEFAULT_FUTURE_CACHE_SONGS)
         val initial = when {
             account != null -> AppPreferencesState(
                 playerStyle = account.playerStyle?.let { runCatching { PlayerStyle.valueOf(it) }.getOrNull() } ?: PlayerStyle.Poster,
                 cacheBudget = account.cacheBudget?.let { runCatching { CacheBudget.valueOf(it) }.getOrNull() } ?: CacheBudget.Default,
                 onlineLyricsMatchingEnabled = account.onlineLyricsMatchingEnabled,
+                autoPlayOnStart = deviceAutoPlay,
+                futureCacheSongs = deviceCacheSongs,
             )
             migratedNamespace == null -> read().also { store.edit().putString(MIGRATED_NAMESPACE, value).apply() }
-            else -> AppPreferencesState()
+            else -> AppPreferencesState(autoPlayOnStart = deviceAutoPlay, futureCacheSongs = deviceCacheSongs)
         }
         _state.value = initial
         store.edit()
@@ -65,6 +70,17 @@ class AppPreferences(context: Context, private val localStore: LocalStore) {
         persist()
     }
 
+    fun setAutoPlayOnStart(enabled: Boolean) {
+        store.edit().putBoolean(AUTO_PLAY_ON_START, enabled).apply()
+        _state.value = _state.value.copy(autoPlayOnStart = enabled)
+    }
+
+    fun setFutureCacheSongs(count: Int) {
+        val coerced = count.coerceIn(0, MAX_FUTURE_CACHE_SONGS)
+        store.edit().putInt(FUTURE_CACHE_SONGS, coerced).apply()
+        _state.value = _state.value.copy(futureCacheSongs = coerced)
+    }
+
     private fun persist() {
         val currentNamespace = namespace ?: return
         val current = _state.value
@@ -84,6 +100,9 @@ class AppPreferences(context: Context, private val localStore: LocalStore) {
         cacheBudget = store.getString(CACHE_BUDGET, null)?.let { runCatching { CacheBudget.valueOf(it) }.getOrNull() }
             ?: CacheBudget.Default,
         onlineLyricsMatchingEnabled = store.getBoolean(ONLINE_LYRICS_MATCHING, true),
+        autoPlayOnStart = store.getBoolean(AUTO_PLAY_ON_START, false),
+        futureCacheSongs = store.getInt(FUTURE_CACHE_SONGS, DEFAULT_FUTURE_CACHE_SONGS)
+            .coerceIn(0, MAX_FUTURE_CACHE_SONGS),
     )
 
     private companion object {
@@ -91,5 +110,9 @@ class AppPreferences(context: Context, private val localStore: LocalStore) {
         const val CACHE_BUDGET = "cache_budget"
         const val ONLINE_LYRICS_MATCHING = "online_lyrics_matching"
         const val MIGRATED_NAMESPACE = "room_migrated_namespace"
+        const val AUTO_PLAY_ON_START = "auto_play_on_start"
+        const val FUTURE_CACHE_SONGS = "future_cache_songs"
+        const val DEFAULT_FUTURE_CACHE_SONGS = 10
+        const val MAX_FUTURE_CACHE_SONGS = 50
     }
 }

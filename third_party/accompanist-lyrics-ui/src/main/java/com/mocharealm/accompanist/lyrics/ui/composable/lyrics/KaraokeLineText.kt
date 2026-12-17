@@ -425,6 +425,7 @@ fun KaraokeLineText(
     showPhonetic: Boolean = true,
     precalculatedLayouts: List<SyllableLayout>? = null,
     isDuoView: Boolean = false,
+    centerAlign: Boolean = false,
     textMeasurer: TextMeasurer = rememberTextMeasurer()
 ) {
     val isLineRtl = remember(line.syllables) { line.syllables.any { it.content.isRtl() } }
@@ -436,12 +437,12 @@ fun KaraokeLineText(
         }
     }
 
-    val translationTextAlign = remember(isRightAligned) {
-        if (isRightAligned) TextAlign.End else TextAlign.Start
+    val translationTextAlign = remember(isRightAligned, centerAlign) {
+        if (centerAlign) TextAlign.Center else if (isRightAligned) TextAlign.End else TextAlign.Start
     }
 
-    val columnHorizontalAlignment = remember(isRightAligned) {
-        if (isRightAligned) Alignment.End else Alignment.Start
+    val columnHorizontalAlignment = remember(isRightAligned, centerAlign) {
+        if (centerAlign) Alignment.CenterHorizontally else if (isRightAligned) Alignment.End else Alignment.Start
     }
 
     val mainLine = line as? KaraokeLine.MainKaraokeLine
@@ -490,7 +491,8 @@ fun KaraokeLineText(
                     blurRadius = { 0f },
                     blendMode = blendMode,
                     activeAlpha = 0.6f,
-                    inactiveAlpha = 0.2f
+                    inactiveAlpha = 0.2f,
+                    centerAlign = centerAlign
                 ) {
                     KaraokeLineText(
                         line = bgLine,
@@ -503,6 +505,7 @@ fun KaraokeLineText(
                         showDebugRectangles = showDebugRectangles,
                         showTranslation = showTranslation,
                         showPhonetic = showPhonetic,
+                        centerAlign = centerAlign,
                         textMeasurer = textMeasurer
                     )
                 }
@@ -584,7 +587,8 @@ fun KaraokeLineText(
                     canvasWidth = availableWidthPx,
                     lineHeight = lineHeight,
                     phoneticHeight = if (showPhonetic) phoneticHeight else 0f,
-                    isRtl = isLineRtl
+                    isRtl = isLineRtl,
+                    centerAlign = centerAlign
                 )
             }
 

@@ -1,15 +1,20 @@
 package com.fnmusic.tv.core.data.server
 
 import android.util.Base64
+import android.util.Log
 import com.fnmusic.tv.core.model.AppError
 import com.fnmusic.tv.core.model.AppException
+import com.fnmusic.tv.core.model.ConnectionMode
+import com.fnmusic.tv.core.model.detectConnectionMode
 import java.io.IOException
 import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -73,12 +78,24 @@ class ConnectionResolver internal constructor(
 
     suspend fun resolve(input: String, useHttps: Boolean): ConnectionTarget {
         val trimmed = input.trim()
+        Log.d("FNDEBUG", "resolve: input='$trimmed' useHttps=$useHttps isFnId=${isFnId(trimmed)}")
         if (!isFnId(trimmed)) {
             val normalized = (ServerUrlNormalizer.normalize(trimmed, useHttps) as? ServerUrlResult.Valid)?.server
                 ?: throw AppException(AppError.Unknown("invalid_server"))
+            Log.d("FNDEBUG", "resolve: direct server=${normalized.apiBase} relay=false")
             return ConnectionTarget(normalized, relayMode = false)
         }
         return resolveFnId(trimmed)
+    }
+
+    /**
+     * 网络切换后重新解析 FNID：复用与登录时完全相同的候选探测与优先级
+     * （局域网 → P2P 公网 → 中继），返回当前网络下第一个可达的地址。
+     * 这样无需重新登录即可在 Wi-Fi（内网直连）与数据网络（P2P/中继）之间自动切换。
+     */
+    suspend fun reResolveFnId(fnId: String): ConnectionTarget {
+        Log.d("FNDEBUG", "reResolveFnId: '$fnId'")
+        return resolveFnId(fnId)
     }
 
     suspend fun verifyAccessCode(target: ConnectionTarget, accessCode: String): ConnectionAccess {
@@ -94,6 +111,7 @@ class ConnectionResolver internal constructor(
             .build()
         val response = client.newCall(request).await()
         response.use {
+            Log.d("FNDEBUG", "verifyAccessCode: url=${request.url} code=${it.code} relay=${target.relayMode}")
             return when {
                 it.isSuccessful -> access
                 accessCode.isBlank() && it.code in ACCESS_CODE_REJECTION_CODES ->
@@ -104,19 +122,31 @@ class ConnectionResolver internal constructor(
         }
     }
 
-    private suspend fun resolveFnId(fnId: String): ConnectionTarget {
-        val params = lookup(fnId)
-        val candidates = buildCandidates(fnId, params)
+    private suspend fun resolveFnId(fnId: String, requiredMode: ConnectionMode? = null): ConnectionTarget {
+        val params = try {
+            lookup(fnId)
+        } catch (e: Exception) {
+            Log.e("FNDEBUG", "resolveFnId: lookup FAILED: ${e.javaClass.simpleName} ${e.message}", e)
+            throw e
+        }
+        Log.d("FNDEBUG", "resolveFnId: lookup OK ipv4=${params.internalIpv4} pub=${params.publicIpv4} fn=${params.relayAddresses} ports=${params.httpPort}/${params.httpsPort}")
+        val allCandidates = buildCandidates(fnId, params)
+        val candidates = if (requiredMode == null) allCandidates else allCandidates.filter { it.mode == requiredMode }
+        if (candidates.isEmpty()) throw AppException(AppError.FnIdUnavailable)
+        Log.d("FNDEBUG", "resolveFnId: candidates=${candidates.map { it.url.toString() + "[${it.mode.label}]" }}")
         val probeClient = client.newBuilder()
             .connectTimeout(1, TimeUnit.SECONDS)
             .readTimeout(1, TimeUnit.SECONDS)
             .writeTimeout(1, TimeUnit.SECONDS)
             .build()
-        val results = coroutineScope {
+        // [FNDEBUG FIX] 探测涉及socket读, 必须在IO线程, 否则Android9+ StrictMode抛NetworkOnMainThreadException
+        val results = withContext(Dispatchers.IO) {
             candidates.map { candidate -> async { candidate to isReachable(probeClient, candidate) } }.awaitAll()
         }
+        Log.d("FNDEBUG", "resolveFnId: probe results=${results.map { (it.first.url.toString()) + "=" + it.second }}")
         val selected = results.firstOrNull { it.second }?.first
             ?: throw AppException(AppError.FnIdUnavailable)
+        Log.d("FNDEBUG", "resolveFnId: SELECTED=${selected.url} relay=${selected.relayMode} mode=${selected.mode}")
         val normalized = (ServerUrlNormalizer.normalize(selected.url.toString(), selected.url.isHttps) as ServerUrlResult.Valid).server
         return ConnectionTarget(normalized, selected.relayMode)
     }
@@ -157,8 +187,14 @@ class ConnectionResolver internal constructor(
             .get()
             .build()
         return try {
-            probeClient.newCall(request).await().use { true }
-        } catch (_: IOException) {
+            probeClient.newCall(request).await().use { resp ->
+                Log.d("FNDEBUG", "probe ${candidate.url} -> HTTP ${resp.code}")
+                // [FNDEBUG FIX] 取消响应体, 避免关闭chunked流时在主线程读socket
+                resp.body.close()
+                true
+            }
+        } catch (e: IOException) {
+            Log.d("FNDEBUG", "probe ${candidate.url} -> EX ${e.javaClass.simpleName}: ${e.message}")
             false
         }
     }
@@ -180,7 +216,18 @@ class ConnectionResolver internal constructor(
     }
 
     private fun MutableList<ProbeCandidate>.addCandidate(value: String, relayMode: Boolean) {
-        value.toHttpUrlOrNull()?.let { add(ProbeCandidate(it, relayMode)) }
+        val url = value.toHttpUrlOrNull() ?: return
+        val mode = detectConnectionMode(value, relayMode)
+        add(ProbeCandidate(url, relayMode, mode))
+    }
+
+    /**
+     * 手动切换链路模式：探测候选后只返回指定模式下第一个可达的地址。
+     * 优先级仍与自动探测一致，但仅接受 [mode] 类型的端点。
+     */
+    suspend fun reResolveFnIdAs(fnId: String, mode: ConnectionMode): ConnectionTarget {
+        Log.d("FNDEBUG", "reResolveFnIdAs: '$fnId' mode=$mode")
+        return resolveFnId(fnId, requiredMode = mode)
     }
 
     companion object {
@@ -206,7 +253,7 @@ internal data class FnConnectionParams(
     val httpsPort: Int,
 )
 
-internal data class ProbeCandidate(val url: HttpUrl, val relayMode: Boolean)
+internal data class ProbeCandidate(val url: HttpUrl, val relayMode: Boolean, val mode: ConnectionMode = ConnectionMode.LAN)
 
 private fun JsonObject.int(name: String): Int? = this[name]?.jsonPrimitive?.intOrNull
 

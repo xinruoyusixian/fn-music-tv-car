@@ -8,6 +8,7 @@ import com.fnmusic.tv.update.UpdateController
 
 internal interface AuthenticatedAppDependencies {
     val appPreferences: AppPreferences
+    val carModePreferences: CarModePreferences
     val musicRepository: MusicRepository
     val playbackController: PlaybackController
     val nowPlayingPresenter: NowPlayingPresenter

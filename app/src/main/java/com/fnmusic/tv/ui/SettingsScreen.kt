@@ -62,18 +62,23 @@ private val SettingsPanel = Color(0xFF151A19)
 private val SettingsControl = Color(0xFF292D31)
 private val SettingsDividerColor = Color(0xFF2A302F)
 private val SettingsBorderColor = Color(0xFF303735)
+private val FUTURE_CACHE_CHOICES = listOf(0, 5, 10, 20, 50)
 
 @Composable
 internal fun SettingsScreen(container: AuthenticatedAppDependencies) {
     val preferences by container.appPreferences.state.collectAsStateWithLifecycle()
+    val carModeEnabled by container.carModePreferences.enabled.collectAsStateWithLifecycle()
     val updateState by container.updateController.state.collectAsStateWithLifecycle()
     val scope = LocalLibraryRetainedState.current.scope
     val coverStyleFocus = remember { FocusRequester() }
     val posterStyleFocus = remember { FocusRequester() }
     val onlineLyricsFocus = remember { FocusRequester() }
+    val autoPlayFocus = remember { FocusRequester() }
+    val futureCacheFocuses = remember { List(FUTURE_CACHE_CHOICES.size) { FocusRequester() } }
     val cacheFocuses = remember { List(CacheBudget.entries.size) { FocusRequester() } }
     val clearCacheFocus = remember { FocusRequester() }
     val updateFocus = remember { FocusRequester() }
+    val carModeFocus = remember { FocusRequester() }
     var usage by remember { mutableStateOf(CacheUsage(artworkBytes = 0, indexBytes = 0)) }
 
     suspend fun refreshUsage() {
@@ -105,11 +110,13 @@ internal fun SettingsScreen(container: AuthenticatedAppDependencies) {
                 .background(Color(0xFF131617), CircleShape),
         )
 
+        // 车机模式左侧加 80dp 原生工具栏安全留白（非车机保持原 40dp 对称内边距）。
+        val settingsSafeStart = if (LocalIsCarDevice.current) CarSafeStart else 40.dp
         Column(
             Modifier
                 .fillMaxSize()
                 .verticalScroll(rememberScrollState())
-                .padding(horizontal = 40.dp, vertical = 28.dp),
+                .padding(start = settingsSafeStart, end = 40.dp, top = 28.dp, bottom = 28.dp),
         ) {
             Text("设置", fontSize = 30.sp, lineHeight = 36.sp, fontWeight = FontWeight.Bold)
             Spacer(Modifier.height(8.dp))
@@ -133,7 +140,7 @@ internal fun SettingsScreen(container: AuthenticatedAppDependencies) {
                             .focusProperties {
                                 left = FocusRequester.Cancel
                                 right = posterStyleFocus
-                                down = onlineLyricsFocus
+                                down = autoPlayFocus
                             }
                             .focusRequester(coverStyleFocus),
                     )
@@ -146,10 +153,49 @@ internal fun SettingsScreen(container: AuthenticatedAppDependencies) {
                             .focusProperties {
                                 left = coverStyleFocus
                                 right = FocusRequester.Cancel
-                                down = onlineLyricsFocus
+                                down = autoPlayFocus
                             }
                             .focusRequester(posterStyleFocus),
                     )
+                }
+                SettingsDivider()
+                SettingsRow(label = "启动播放", height = 65.dp) {
+                    SettingsCheckbox(
+                        label = "打开应用自动播放",
+                        selected = preferences.autoPlayOnStart,
+                        onClick = {
+                            container.appPreferences.setAutoPlayOnStart(!preferences.autoPlayOnStart)
+                        },
+                        modifier = Modifier
+                            .focusProperties {
+                                up = coverStyleFocus
+                                down = futureCacheFocuses.first()
+                                left = FocusRequester.Cancel
+                                right = FocusRequester.Cancel
+                            }
+                            .focusRequester(autoPlayFocus),
+                    )
+                }
+                SettingsDivider()
+                SettingsRow(label = "预缓存歌曲", height = 65.dp) {
+                    FUTURE_CACHE_CHOICES.forEachIndexed { index, count ->
+                        SettingsChoiceButton(
+                            label = if (count == 0) "关闭" else "$count 首",
+                            selected = preferences.futureCacheSongs == count,
+                            onClick = { container.appPreferences.setFutureCacheSongs(count) },
+                            modifier = Modifier
+                                .width(76.dp)
+                                .focusProperties {
+                                    up = autoPlayFocus
+                                    down = onlineLyricsFocus
+                                    left = futureCacheFocuses.getOrNull(index - 1)
+                                        ?: FocusRequester.Cancel
+                                    right = futureCacheFocuses.getOrNull(index + 1)
+                                        ?: FocusRequester.Cancel
+                                }
+                                .focusRequester(futureCacheFocuses[index]),
+                        )
+                    }
                 }
                 SettingsDivider()
                 SettingsRow(label = "歌词", height = 65.dp) {
@@ -163,7 +209,7 @@ internal fun SettingsScreen(container: AuthenticatedAppDependencies) {
                         },
                         modifier = Modifier
                             .focusProperties {
-                                up = coverStyleFocus
+                                up = futureCacheFocuses.last()
                                 down = cacheFocuses.first()
                                 left = FocusRequester.Cancel
                                 right = FocusRequester.Cancel
@@ -202,7 +248,7 @@ internal fun SettingsScreen(container: AuthenticatedAppDependencies) {
                                             down = if (container.updateController.enabled) {
                                                 updateFocus
                                             } else {
-                                                FocusRequester.Cancel
+                                                carModeFocus
                                             }
                                             left = cacheFocuses.getOrNull(index - 1)
                                                 ?: FocusRequester.Cancel
@@ -242,6 +288,39 @@ internal fun SettingsScreen(container: AuthenticatedAppDependencies) {
                                 right = FocusRequester.Cancel
                             }
                             .focusRequester(clearCacheFocus),
+                    )
+                }
+            }
+
+            Spacer(Modifier.height(14.dp))
+            Text("车机交互（测试）", fontSize = 16.sp, lineHeight = 20.sp, fontWeight = FontWeight.SemiBold)
+            Spacer(Modifier.height(10.dp))
+            Column(
+                Modifier
+                    .fillMaxWidth()
+                    .background(SettingsPanel, RoundedCornerShape(9.dp))
+                    .border(0.75.dp, SettingsBorderColor, RoundedCornerShape(9.dp))
+                    .padding(horizontal = 22.dp),
+            ) {
+                SettingsRow(label = "车机模式", height = 65.dp) {
+                    SettingsCheckbox(
+                        label = "强制开启",
+                        selected = carModeEnabled,
+                        onClick = { container.carModePreferences.setEnabled(!carModeEnabled) },
+                        modifier = Modifier
+                            .focusProperties {
+                                up = if (container.updateController.enabled) updateFocus else clearCacheFocus
+                                down = FocusRequester.Cancel
+                                left = FocusRequester.Cancel
+                                right = FocusRequester.Cancel
+                            }
+                            .focusRequester(carModeFocus),
+                    )
+                    Text(
+                        "开启后放大布局并启用滑动导航，方便在平板上模拟车机",
+                        color = FnColors.Muted,
+                        fontSize = 11.sp,
+                        lineHeight = 13.sp,
                     )
                 }
             }
@@ -308,7 +387,7 @@ internal fun SettingsScreen(container: AuthenticatedAppDependencies) {
                                 .height(36.dp)
                                 .focusProperties {
                                     up = clearCacheFocus
-                                    down = FocusRequester.Cancel
+                                    down = carModeFocus
                                     left = FocusRequester.Cancel
                                     right = FocusRequester.Cancel
                                 }

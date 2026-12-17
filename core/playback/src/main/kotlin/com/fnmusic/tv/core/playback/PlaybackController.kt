@@ -93,6 +93,8 @@ class PlaybackController(
     private var pendingCredentials: PlaybackCredentials? = null
     private var currentNamespace: String? = null
     private var restored = false
+    // 打开应用恢复队列后是否自动开始播放（设置项下发）
+    private var autoPlayOnRestore = false
     private var generation = 0L
     private var snapshotRevision = 0L
     private var presentationRevision = 0L
@@ -124,6 +126,8 @@ class PlaybackController(
                     autoAdvanceGate.reset()
                     structuralSnapshot(player)
                 }
+                // 切歌后滚动预缓存后续歌曲
+                if (mediaItem != null) sendPrefetchCommand(player)
             }
         }
 
@@ -149,6 +153,34 @@ class PlaybackController(
                 ),
             )
         }
+    }
+
+    /** 设置"打开应用自动播放"，在下次恢复播放队列时生效。 */
+    fun setAutoPlayOnRestore(enabled: Boolean) {
+        autoPlayOnRestore = enabled
+    }
+
+    private var futureCacheSongs = 10
+
+    /**
+     * 配置后续歌曲预缓存数量，并把队列中当前曲目之后的若干首 URL 下发给服务预缓存。
+     * 切歌时 listener 会再次下发，保证"未来歌曲"滚动更新。
+     */
+    fun configureFutureCache(songCount: Int) {
+        futureCacheSongs = songCount.coerceIn(0, 50)
+        controller?.let(::sendPrefetchCommand)
+    }
+
+    private fun sendPrefetchCommand(player: MediaController) {
+        val start = (player.currentMediaItemIndex + 1).coerceAtLeast(0)
+        val uris = (start until player.mediaItemCount).mapNotNull { index ->
+            player.getMediaItemAt(index).localConfiguration?.uri?.toString()
+        }
+        val args = Bundle().apply {
+            putInt(PlaybackCommands.FutureCacheSongs, futureCacheSongs)
+            putStringArrayList(PlaybackCommands.PrefetchUris, ArrayList(uris))
+        }
+        player.sendCustomCommand(PlaybackCommands.ConfigureCacheCommand, args)
     }
 
     fun connect() {
@@ -465,9 +497,30 @@ class PlaybackController(
         }
     }
 
+    /**
+     * 网络切换导致媒体源错误后重试当前曲目。
+     * 用持久化的队列快照重建播放列表并回到当前曲目；媒体 URL 会在实际请求时由
+     * ResolvingDataSource 重写到当前生效地址（P2P/中继），因此可从新端点续播。
+     */
+    fun retryCurrentAfterNetworkChange() {
+        val player = controller ?: return
+        val namespace = currentNamespace ?: return
+        scope.launch {
+            val account = runCatching { sessionStore.read(namespace) }.getOrNull()
+            // 网络切换重建队列时保持当前播放状态，不按“打开应用自动播放”设置强行起播。
+            restoreQueue(player, account?.queueJson, account?.frozenQueueJson, autoPlay = false)
+            PlaybackTransportBridge.setOwnership(ownershipFor(queueKind))
+            project(player)
+        }
+    }
+
     fun next() {
         if (queueKind == QueueKind.Roam) advanceRoam(RoamDirection.Next)
-        else controller?.seekToNextMediaItem()
+        else controller?.let { player ->
+            player.seekToNextMediaItem()
+            // 切歌即播放：暂停状态下切歌后不再保持暂停
+            player.play()
+        }
     }
 
     fun previous() {
@@ -478,12 +531,20 @@ class PlaybackController(
         controller?.let { player ->
             if (player.currentPosition > PREVIOUS_RESTART_THRESHOLD_MS) player.seekTo(0L)
             else player.seekToPreviousMediaItem()
+            // 切歌即播放：暂停状态下切歌后不再保持暂停
+            player.play()
         }
     }
 
     fun seekBy(offsetMs: Long) = controller?.let { player ->
         val upperBound = player.duration.takeIf { it > 0 } ?: Long.MAX_VALUE
         player.seekTo((player.currentPosition + offsetMs).coerceIn(0L, upperBound))
+    }
+
+    /** 绝对位置跳转，供拖动进度条实时 scrubbing 使用；相对 seekBy 不受低频快照基准影响。 */
+    fun seekTo(positionMs: Long) = controller?.let { player ->
+        val upperBound = player.duration.takeIf { it > 0 } ?: Long.MAX_VALUE
+        player.seekTo(positionMs.coerceIn(0L, upperBound))
     }
 
     fun selectQueueItem(queueIndex: Int): PlaybackTransition? {
@@ -1211,11 +1272,17 @@ class PlaybackController(
             ?: if (player.playWhenReady) PlaybackPlayIntent.Play else PlaybackPlayIntent.Pause,
     )
 
-    private suspend fun restoreQueue(player: MediaController, encoded: String?, legacyFrozen: String?) {
+    private suspend fun restoreQueue(
+        player: MediaController,
+        encoded: String?,
+        legacyFrozen: String?,
+        autoPlay: Boolean = autoPlayOnRestore,
+    ) {
         val snapshot = encoded?.let { PlaybackSnapshotCodec.decode(it, legacyFrozen) } ?: return
         if (snapshot.items.isEmpty()) return
         applySnapshot(player, snapshot)
-        player.pause()
+        // 仅冷启动恢复队列时遵循“打开应用自动播放”；网络切换重试保持暂停避免打断当前状态。
+        if (autoPlay) player.play() else player.pause()
         if (snapshot.legacy) structuralSnapshot(player)?.awaitCommitted()
     }
 

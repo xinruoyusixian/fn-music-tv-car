@@ -1,7 +1,7 @@
 package com.fnmusic.tv.core.playback
 
 import androidx.media3.common.util.UnstableApi
-import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.datasource.ResolvingDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import java.io.File
@@ -27,10 +27,10 @@ class PlaybackServiceConfigurationTest {
     val temporaryFolder = TemporaryFolder()
 
     @Test
-    fun `playback uses direct authenticated HTTP data sources`() {
-        val dataSource = createPlaybackHttpDataSourceFactory().createDataSource()
+    fun `playback wraps HTTP data source with URL resolving for network switching`() {
+        val dataSource = createPlaybackHttpDataSourceFactory().resolving.createDataSource()
 
-        assertEquals(DefaultHttpDataSource::class.java, dataSource.javaClass)
+        assertEquals(ResolvingDataSource::class.java, dataSource.javaClass)
     }
 
     @Test

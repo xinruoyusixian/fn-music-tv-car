@@ -1,5 +1,6 @@
 package com.fnmusic.tv.core.data.api
 
+import android.util.Log
 import com.fnmusic.tv.core.data.server.NormalizedServer
 import com.fnmusic.tv.core.data.server.ConnectionAccess
 import com.fnmusic.tv.core.model.AppError
@@ -22,12 +23,22 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 
 class TrimMusicApi(
-    private val server: NormalizedServer,
+    server: NormalizedServer,
     private val client: OkHttpClient,
     private val token: () -> String?,
-    private val access: ConnectionAccess = ConnectionAccess(),
+    access: ConnectionAccess = ConnectionAccess(),
 ) {
+    // 网络切换（局域网/P2P/中继）后可原地更新地址与鉴权方式，
+    // 让所有请求自动指向当前可达端点并带上正确的 relay Cookie。
+    @Volatile private var server: NormalizedServer = server
+    @Volatile private var access: ConnectionAccess = access
+
     fun apiBase(): String = server.apiBase.toString()
+
+    fun updateConnection(next: NormalizedServer, nextAccess: ConnectionAccess) {
+        server = next
+        access = nextAccess
+    }
     suspend fun systemConfig(): SystemConfigDto = get("sys/config", authenticated = false)
 
     suspend fun login(username: String, password: String, deviceId: String): LoginResultDto {
@@ -39,12 +50,21 @@ class TrimMusicApi(
         }
     }
 
-    internal suspend fun login(username: String, password: PasswordHash, deviceId: String): LoginResultDto =
-        post(
-            "user/password-login",
-            PasswordLoginRequest(username, password.encoded, deviceId),
-            authenticated = false,
-        )
+    internal suspend fun login(username: String, password: PasswordHash, deviceId: String): LoginResultDto {
+        Log.d("FNDEBUG", "login POST apiBase=${apiBase()} user=$username sha=${password.encoded.take(12)}... device=$deviceId")
+        return try {
+            val result = post<PasswordLoginRequest, LoginResultDto>(
+                "user/password-login",
+                PasswordLoginRequest(username, password.encoded, deviceId),
+                authenticated = false,
+            )
+            Log.d("FNDEBUG", "login OK token=${result.userToken.take(12)}...")
+            result
+        } catch (e: Exception) {
+            Log.e("FNDEBUG", "login FAILED: ${e.javaClass.simpleName} ${e.message}", e)
+            throw e
+        }
+    }
 
     suspend fun me(): UserDto = get("user/me")
 
@@ -197,6 +217,7 @@ class TrimMusicApi(
                         }
 
                         override fun onResponse(call: Call, response: Response) {
+                            Log.d("FNDEBUG", "HTTP ${request.method} ${request.url} -> ${response.code} relay=${access.relayMode} redirects=$redirects")
                             if (access.relayMode && response.isRedirect && redirects < MAX_RELAY_REDIRECTS) {
                                 val next = response.header("Location")?.let { request.url.resolve(it) }
                                 response.close()

@@ -12,6 +12,10 @@ data class AppPreferencesState(
     val playerStyle: PlayerStyle = PlayerStyle.Poster,
     val cacheBudget: CacheBudget = CacheBudget.Default,
     val onlineLyricsMatchingEnabled: Boolean = true,
+    // 打开应用时是否自动开始播放（设备级设置）
+    val autoPlayOnStart: Boolean = false,
+    // 预缓存的后续歌曲数量（设备级设置，默认 10 首）
+    val futureCacheSongs: Int = 10,
 )
 
 data class CacheUsage(

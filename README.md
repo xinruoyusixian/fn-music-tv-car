@@ -2,15 +2,30 @@
   <img src="docs/assets/logo.svg" width="108" height="108" alt="回声台 Logo">
 </p>
 
-<h1 align="center">回声台</h1>
+<h1 align="center">回声台 · 车机适配版</h1>
 
-<p align="center">面向 Android TV 与 Android 投影设备，也可侧载至普通安卓车机的飞牛音乐第三方客户端</p>
+<p align="center">基于 <a href="https://github.com/QiaoKes/fn-music-tv">QiaoKes/fn-music-tv（回声台）</a> 修改，专门适配横屏车机 / Android Automotive 的飞牛音乐第三方客户端</p>
 
-项目使用 Kotlin、Compose for TV 与 Media3 构建，针对电视大屏、横屏布局、遥控器和
-触屏操作进行了适配。
+> **fork 声明**：本项目是 [QiaoKes/fn-music-tv](https://github.com/QiaoKes/fn-music-tv)（原作者 **QiaoKes**）的修改版本，
+> 在原项目基础上做了车机横屏三屏交互、左侧原生工具栏安全留白、播放/歌词/漫游优化、连接模式自动切换、
+> 未来歌曲预缓存等适配。原项目版权与署名归原作者所有，本项目遵循原项目的 GPL-3.0 许可继续开源。
+> 感谢原作者 [QiaoKes](https://github.com/QiaoKes) 的开源贡献。
+
+项目使用 Kotlin、Compose for TV 与 Media3 构建，针对车机横屏、大屏触控、D-pad 焦点操作进行了适配。
 
 > 本项目为第三方客户端，与飞牛官方无关。使用前请确保已经部署可访问的飞牛音乐服务，
-> 并遵守相关服务条款。
+> 并遵守相关服务条款。驾驶过程中请勿操作车机。
+
+## 车机适配版相对原项目的改动
+
+- **横屏三屏**：正在播放 / 全部歌曲 / 我的，支持左右滑动与顶部 tab 切换，界面随车机分辨率动态缩放。
+- **左侧安全留白**：按车机 HMI 规范预留左侧 64dp 系统工具栏避让区 + 16dp 边距，避免被原生侧边栏遮挡。
+- **播放器**：封面列右移、进度条与封面容器对齐、歌词高亮居中放大、配色随封面主色切换。
+- **漫游**：每点一次切换 随机漫游 / 收藏漫游 并立即随机播放，无需图标与后置文字。
+- **连接**：FNID 局域网 → P2P → 中继自动选路，切网自动重连；支持右上角手动切换/锁定连接模式。
+- **预缓存**：可配置预缓存后续 5/10/20/50 首歌曲，临时断网也能继续播放。
+- **启动播放**：可设置打开应用时自动恢复播放。
+- **安全**：源码不内置任何 NAS 地址、账号或密码，凭据一律由用户输入或从登录历史恢复。
 
 ## 主要功能
 
@@ -25,6 +40,14 @@
 - **本地缓存**：缓存封面与音乐库资料，可设置图片缓存上限并手动清理。
 
 ## 界面预览
+
+### 车机横屏三屏（本适配版）
+
+| 正在播放 | 全部歌曲 |
+| --- | --- |
+| ![正在播放](docs/images/car/now-playing.png) | ![全部歌曲](docs/images/car/all-songs.png) |
+
+### 原项目界面（电视 / 投影）
 
 | 首页 | 我的音乐 |
 | --- | --- |
@@ -49,13 +72,14 @@
   <img src="docs/images/support_aifadian.svg" alt="support_aifadian">
 </a>
 
-如果这个项目对你有所帮助，欢迎留下 Star 或通过爱发电支持项目。您的每一份认可，都会成为我持续完善体验的动力。
+此爱发电页面属于原作者 [QiaoKes](https://github.com/QiaoKes)，若你认可原项目，欢迎通过它支持原作者。
+本车机适配版的问题与建议可在 [本仓库 Issues](https://github.com/xinruoyusixian/fn-music-tv-car/issues) 反馈。
 
 ## 安装
 
 ### 下载预编译版本
 
-前往 [Releases](https://github.com/QiaoKes/fn-music-tv/releases) 下载最新版通用 APK：
+前往本仓库 [Releases](https://github.com/xinruoyusixian/fn-music-tv-car/releases) 下载最新版车机侧载 APK：
 
 ```text
 fn-music-tv-<version>-universal.apk
@@ -126,8 +150,8 @@ adb install fn-music-tv-<version>-universal.apk
 克隆项目并构建侧载调试包：
 
 ```sh
-git clone https://github.com/QiaoKes/fn-music-tv.git
-cd fn-music-tv
+git clone https://github.com/xinruoyusixian/fn-music-tv-car.git
+cd fn-music-tv-car
 ./gradlew :app:assembleSideloadDebug
 ```
 

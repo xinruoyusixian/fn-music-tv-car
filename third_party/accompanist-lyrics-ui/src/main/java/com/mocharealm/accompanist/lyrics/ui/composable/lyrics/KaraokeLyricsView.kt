@@ -131,7 +131,10 @@ fun KaraokeLyricsView(
     offset: Dp = 32.dp,
     keepAliveZone: Dp = 100.dp,
     blurDelta: Float = 3f,
-    showDebugRectangles: Boolean = false
+    showDebugRectangles: Boolean = false,
+    // 车机横屏：歌词水平居中 + 未聚焦行缩小；默认 false 保持旧播放器行为
+    centerAlign: Boolean = false,
+    inactiveScale: Float = 0.98f,
 ) {
     val density = LocalDensity.current
     val stableNormalTextStyle = remember(normalLineTextStyle) { normalLineTextStyle }
@@ -415,7 +418,11 @@ fun KaraokeLyricsView(
                                     isManualScrolling,
                                     stiffness = dynamicStiffness
                                 ),
-                            horizontalAlignment = if (isVisualRightAligned) Alignment.End else Alignment.Start
+                            horizontalAlignment = when {
+                                centerAlign -> Alignment.CenterHorizontally
+                                isVisualRightAligned -> Alignment.End
+                                else -> Alignment.Start
+                            }
                         ) {
                             val animDuration = 600
 
@@ -459,6 +466,8 @@ fun KaraokeLyricsView(
                                             onLinePressed = { onLinePressed(line) },
                                             blurRadius = { blurRadiusState.value },
                                             blendMode = stableBlendMode,
+                                            inactiveScale = inactiveScale,
+                                            centerAlign = centerAlign,
                                         ) {
                                             KaraokeLineText(
                                                 line = line,
@@ -471,7 +480,8 @@ fun KaraokeLyricsView(
                                                 showDebugRectangles = showDebugRectangles,
                                                 showTranslation = showTranslation,
                                                 showPhonetic = showPhonetic,
-                                                precalculatedLayouts = layoutCache[index]
+                                                precalculatedLayouts = layoutCache[index],
+                                                centerAlign = centerAlign
                                             )
                                         }
                                     }
@@ -486,6 +496,8 @@ fun KaraokeLyricsView(
                                         onLinePressed = { onLinePressed(line) },
                                         blurRadius = { blurRadiusState.value },
                                         blendMode = stableBlendMode,
+                                        inactiveScale = inactiveScale,
+                                        centerAlign = centerAlign,
                                     ) {
                                         SyncedLineText(
                                             line = line,
@@ -493,6 +505,7 @@ fun KaraokeLyricsView(
                                             textStyle = stableNormalTextStyle.copy(lineHeight = 1.2.em),
                                             textColor = textColor,
                                             showTranslation = showTranslation,
+                                            centerAlign = centerAlign,
                                         )
                                     }
                                 }

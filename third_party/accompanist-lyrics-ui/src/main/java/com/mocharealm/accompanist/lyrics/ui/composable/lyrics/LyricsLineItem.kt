@@ -30,12 +30,14 @@ fun LyricsLineItem(
     modifier: Modifier = Modifier,
     activeAlpha: Float = 1f,
     inactiveAlpha: Float = 0.4f,
+    inactiveScale: Float = 0.98f,
     blendMode: BlendMode = BlendMode.SrcOver,
     isInteractive: Boolean = true,
+    centerAlign: Boolean = false,
     content: @Composable () -> Unit
 ) {
     val scaleState by animateFloatAsState(
-        targetValue = if (isFocused) 1f else 0.98f,
+        targetValue = if (isFocused) 1f else inactiveScale,
         animationSpec = if (isFocused) {
             tween(durationMillis = 600, easing = LinearOutSlowInEasing)
         } else {
@@ -56,7 +58,7 @@ fun LyricsLineItem(
                 scaleX = scaleState
                 scaleY = scaleState
                 alpha = alphaState
-                transformOrigin = TransformOrigin(if (isRightAligned) 1f else 0f, 1f)
+                transformOrigin = TransformOrigin(if (centerAlign) 0.5f else if (isRightAligned) 1f else 0f, 1f)
                 this.blendMode = blendMode
                 compositingStrategy = CompositingStrategy.Offscreen
 

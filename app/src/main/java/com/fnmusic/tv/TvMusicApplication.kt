@@ -24,6 +24,7 @@ internal class AppContainer(private val application: Application) : AppUiDepende
     private val localStore = LocalStore(application)
     override val sessionRepository = SessionRepository(application)
     override val appPreferences = AppPreferences(application, localStore)
+    override val carModePreferences = CarModePreferences(application)
     override val musicRepository = MusicRepository(application, sessionRepository, appPreferences, localStore)
     private val applicationScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     override val updateController: UpdateCoordinator = UpdateCoordinator(application, applicationScope)

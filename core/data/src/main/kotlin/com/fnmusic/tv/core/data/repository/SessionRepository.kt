@@ -1,6 +1,7 @@
 package com.fnmusic.tv.core.data.repository
 
 import android.content.Context
+import android.util.Log
 import com.fnmusic.tv.core.data.api.PasswordHash
 import com.fnmusic.tv.core.data.api.TrimMusicApi
 import com.fnmusic.tv.core.data.api.isRetryableRequestFailure
@@ -16,6 +17,9 @@ import com.fnmusic.tv.core.data.server.NormalizedServer
 import com.fnmusic.tv.core.data.server.ServerUrlNormalizer
 import com.fnmusic.tv.core.data.server.ServerUrlResult
 import com.fnmusic.tv.core.model.AppError
+import com.fnmusic.tv.core.model.ConnectionMode
+import com.fnmusic.tv.core.model.ConnectionRuntime
+import com.fnmusic.tv.core.model.detectConnectionMode
 import com.fnmusic.tv.core.model.AppException
 import com.fnmusic.tv.core.model.PlaybackCredentials
 import com.fnmusic.tv.core.model.Playlist
@@ -24,8 +28,11 @@ import com.fnmusic.tv.core.model.User
 import java.io.IOException
 import java.util.UUID
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -90,6 +97,20 @@ class SessionRepository internal constructor(
     private var api: TrimMusicApi? = null
     private val authVerification = Mutex()
     private val credentialsMutex = Mutex()
+    private val reconnectMutex = Mutex()
+    // 失败兜底重连用的内部作用域与限流。
+    private val reconnectScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val applicationScopeForReconnect get() = reconnectScope
+    private var lastFailureReconnectAt = 0L
+    // 连接端点（地址/relay 模式）变化计数。Coordinator 据此重新下发播放凭证，
+    // 让正在播放的歌在新地址上继续，不中断。
+    private val _connectionEpoch = MutableStateFlow(0)
+    val connectionEpoch: StateFlow<Int> = _connectionEpoch.asStateFlow()
+    // 当前链路模式（局域网/P2P/中继），供车机播放页右上角展示与手动切换。
+    private val _connectionMode = MutableStateFlow(ConnectionMode.LAN)
+    val connectionMode: StateFlow<ConnectionMode> = _connectionMode.asStateFlow()
+    // 手动指定模式的请求（0=自动）。切换后供自动重连参考，避免被自动探测覆盖回原模式。
+    @Volatile private var preferredMode: Int = 0
 
     val savedServer: String get() = preferences.getString(SERVER, "").orEmpty()
     val recentServers: List<String>
@@ -150,6 +171,7 @@ class SessionRepository internal constructor(
         remember: Boolean,
         accessCode: CharArray = charArrayOf(),
     ) {
+        Log.d("FNDEBUG", "SessionRepository.login: server='$serverInput' https=$useHttps user='$username' remember=$remember pwLen=${password.size}")
         try {
             loadRememberedCredentials()
             val passwordHash = PasswordHash.fromPlaintext(password)
@@ -178,14 +200,17 @@ class SessionRepository internal constructor(
                 ?: throw AppException(AppError.Unauthenticated)
             val passwordHash = PasswordHash.parse(profile.passwordSha256)
                 ?: throw AppException(AppError.Unknown("invalid_saved_password"))
+            // FNID 历史登录也重新探测当前网络下的地址，不用固化的 relayMode 跳过解析。
+            val resource = profile.resource.takeIf { it.isNotBlank() } ?: profile.server
+            val isFn = ConnectionResolver.isFnId(resource)
             loginWithCredential(
-                serverInput = profile.server,
+                serverInput = if (isFn) resource else profile.server,
                 useHttps = false,
                 username = profile.username,
                 passwordHash = passwordHash,
                 remember = remember,
                 accessCode = accessCode?.concatToString() ?: profile.accessCode.orEmpty(),
-                restoredRelayMode = profile.relayMode,
+                restoredRelayMode = if (isFn) null else profile.relayMode,
                 existingProfileId = profile.id,
             )
         } catch (cause: CancellationException) {
@@ -247,6 +272,7 @@ class SessionRepository internal constructor(
 
     fun showLogin() {
         api = null
+        ConnectionRuntime.clear()
         _state.value = signedOut(selectedProfileId = memoryProfileId)
     }
 
@@ -256,6 +282,7 @@ class SessionRepository internal constructor(
         } finally {
             clearCurrentToken()
             api = null
+            ConnectionRuntime.clear()
             _state.value = signedOut(selectedProfileId = memoryProfileId)
         }
     }
@@ -289,10 +316,22 @@ class SessionRepository internal constructor(
             when (cause.error) {
                 AppError.AccountDisabled -> invalidateSession(AppError.AccountDisabled)
                 AppError.Unauthenticated -> verifyCurrentSession(current)
+                AppError.NetworkUnavailable -> maybeReconnectAfterFailure()
                 else -> Unit
             }
             throw cause
         }
+    }
+
+    /**
+     * API 请求因网络不可达失败后，尝试重新解析端点作为兜底（网络回调未覆盖的场景，
+     * 例如仍连着 Wi-Fi 但 NAS 换到了外网）。带时间限流，避免请求风暴。
+     */
+    private fun maybeReconnectAfterFailure() {
+        val now = clock()
+        if (now - lastFailureReconnectAt < FAILURE_RECONNECT_COOLDOWN_MS) return
+        lastFailureReconnectAt = now
+        applicationScopeForReconnect?.launch { reconnect() }
     }
 
     suspend fun verifyCurrentSession(): Boolean {
@@ -315,11 +354,113 @@ class SessionRepository internal constructor(
         }
     }
 
+    /**
+     * 网络切换（Wi-Fi ↔ 数据）后重新解析连接端点。
+     *
+     * FNID 登录时真实地址随网络而变：局域网用内网直连、外网用 P2P 或中继。
+     * 用保存的 FNID 原文重新探测（优先级：局域网 → P2P → 中继），若当前地址
+     * 或 relay 模式变化就原地更新 API 并通知 Coordinator 重新下发播放凭证，
+     * 使正在播放的歌曲切到新地址继续播放，无需用户重新登录。
+     *
+     * @return true 表示端点确实发生了变化。
+     */
+    suspend fun reconnect(): Boolean {
+        val currentApi = api ?: return false
+        val profile = activeProfile() ?: return false
+        val resource = profile.resource.takeIf { it.isNotBlank() } ?: profile.server
+        if (!ConnectionResolver.isFnId(resource)) {
+            // 直连地址是固定的，不随网络切换，无需重解析。
+            return false
+        }
+        return reconnectMutex.withLock {
+            // 拿到锁后再核对一次，避免并发重连重复请求。
+            if (api !== currentApi) return@withLock false
+            try {
+                val client = clientFactory()
+                val resolver = ConnectionResolver(client)
+                // 若用户手动指定过链路模式，自动重连保持该模式，避免刚切到中继又被自动探测覆盖回 P2P。
+                val target = if (preferredMode > 0) {
+                    ConnectionMode.entries.getOrNull(preferredMode - 1)
+                        ?.let { resolver.reResolveFnIdAs(resource, it) }
+                        ?: resolver.reResolveFnId(resource)
+                } else {
+                    resolver.reResolveFnId(resource)
+                }
+                val newBase = target.server.apiBase.toString()
+                val changed = newBase != currentApi.apiBase() || target.relayMode != connectionAccess.relayMode
+                if (!changed) {
+                    Log.d("FNDEBUG", "reconnect: endpoint unchanged ($newBase relay=${target.relayMode})")
+                    return@withLock false
+                }
+                // access code 不变，只需同步 relay 模式对应的请求头。
+                val newAccess = connectionAccess.copy(relayMode = target.relayMode)
+                currentApi.updateConnection(target.server, newAccess)
+                connectionAccess = newAccess
+                ConnectionRuntime.publish(newBase, target.relayMode, memoryToken, connectionAccess.encodedAccessCode)
+                publishConnectionMode(newBase, target.relayMode)
+                _connectionEpoch.value += 1
+                Log.d("FNDEBUG", "reconnect: switched -> $newBase relay=${target.relayMode}")
+                true
+            } catch (cause: CancellationException) {
+                throw cause
+            } catch (cause: Exception) {
+                Log.w("FNDEBUG", "reconnect failed: ${cause.javaClass.simpleName} ${cause.message}")
+                false
+            }
+        }
+    }
+
+    /**
+     * 手动切换链路模式（局域网 / P2P / 中继）。
+     * 用保存的 FNID 重新探测，但只接受目标模式的候选；成功后原地更新 API、鉴权与播放地址，
+     * 并通过 connectionEpoch 通知 Coordinator 重新下发播放凭证。
+     * @return 切换是否成功。
+     */
+    suspend fun switchConnectionMode(mode: ConnectionMode): Boolean {
+        val currentApi = api ?: return false
+        val profile = activeProfile() ?: return false
+        val resource = profile.resource.takeIf { it.isNotBlank() } ?: profile.server
+        if (!ConnectionResolver.isFnId(resource)) return false
+        return reconnectMutex.withLock {
+            try {
+                val resolver = ConnectionResolver(clientFactory())
+                val target = resolver.reResolveFnIdAs(resource, mode)
+                val newBase = target.server.apiBase.toString()
+                val newAccess = connectionAccess.copy(relayMode = target.relayMode)
+                currentApi.updateConnection(target.server, newAccess)
+                connectionAccess = newAccess
+                ConnectionRuntime.publish(newBase, target.relayMode, memoryToken, newAccess.encodedAccessCode)
+                publishConnectionMode(newBase, target.relayMode)
+                preferredMode = mode.ordinal + 1
+                _connectionEpoch.value += 1
+                Log.d("FNDEBUG", "switchConnectionMode -> $mode $newBase relay=${target.relayMode}")
+                true
+            } catch (cause: CancellationException) {
+                throw cause
+            } catch (cause: Exception) {
+                Log.w("FNDEBUG", "switchConnectionMode failed: ${cause.javaClass.simpleName} ${cause.message}")
+                false
+            }
+        }
+    }
+
     private suspend fun restoreAttempt(targetServer: String, profile: StoredLoginProfile?) {
         val accessCode = profile?.accessCode.orEmpty().ifBlank { memoryAccessCode.orEmpty() }
+        // FNID 用户冷启动也重新探测当前网络下的地址（局域网→P2P→中继），
+        // 不沿用上次固化的具体 IP，否则换网络后恢复会连不上。
+        val resource = profile?.resource?.takeIf { it.isNotBlank() } ?: targetServer
+        if (ConnectionResolver.isFnId(resource)) {
+            val connected = connect(resource, useHttps = false, accessCode)
+            finishRestore(connected, profile, tokenPresent = memoryToken != null)
+            return
+        }
         val connected = connect(targetServer, useHttps = false, accessCode, profile?.relayMode ?: savedRelayMode)
-        val token = memoryToken
-        if (token != null) {
+        finishRestore(connected, profile, tokenPresent = memoryToken != null)
+    }
+
+    /** 恢复会话：优先用已保存 token 校验，失败则回退到保存的账号密码重新登录。 */
+    private suspend fun finishRestore(connected: ConnectedServer, profile: StoredLoginProfile?, tokenPresent: Boolean) {
+        if (tokenPresent) {
             try {
                 val user = connected.api.me().toDomain()
                 completeSignIn(connected, user)
@@ -370,6 +511,8 @@ class SessionRepository internal constructor(
                 accessCode = accessCode.takeIf(String::isNotBlank),
                 userToken = result.userToken,
                 lastUsedAt = clock(),
+                // 保存原始输入（FNID 或直连地址），供切网后重新解析使用。
+                resource = serverInput.trim(),
             )
             memoryProfileId = profile.id
             persistProfile(profile, makeActive = true)
@@ -386,12 +529,25 @@ class SessionRepository internal constructor(
     private fun completeSignIn(connected: ConnectedServer, user: User) {
         api = connected.api
         connectionAccess = connected.access
+        ConnectionRuntime.publish(
+            connected.normalized.apiBase.toString(),
+            connected.access.relayMode,
+            memoryToken,
+            connected.access.encodedAccessCode,
+        )
+        _connectionMode.value = detectConnectionMode(connected.normalized.apiBase.toString(), connected.access.relayMode)
+        _connectionEpoch.value += 1
         _state.value = SessionState.SignedIn(connected.server, user)
+    }
+
+    private fun publishConnectionMode(apiBase: String, relayMode: Boolean) {
+        _connectionMode.value = detectConnectionMode(apiBase, relayMode)
     }
 
     private suspend fun invalidateSession(error: AppError) {
         clearCurrentToken()
         api = null
+        ConnectionRuntime.clear()
         _state.value = signedOut(error, memoryProfileId)
     }
 
@@ -411,11 +567,18 @@ class SessionRepository internal constructor(
                     ?: throw AppException(AppError.Unknown("invalid_server"))
                 ConnectionTarget(normalized, restoredRelayMode)
             }
+            Log.d("FNDEBUG", "connect: target.apiBase=${target.server.apiBase} relay=${target.relayMode}")
             val access = resolver.verifyAccessCode(target, accessCode)
             val candidate = TrimMusicApi(target.server, client, { memoryToken }, access)
-            return ConnectedServer(target.server, candidate.systemConfig().toDomain(), candidate, access)
+            val sysCfg = candidate.systemConfig()
+            Log.d("FNDEBUG", "connect: systemConfig OK serverName=${sysCfg.serverName}")
+            return ConnectedServer(target.server, sysCfg.toDomain(), candidate, access)
         } catch (cause: IOException) {
+            Log.e("FNDEBUG", "connect: IOException ${cause.message}", cause)
             throw AppException(AppError.NetworkUnavailable, cause)
+        } catch (cause: Exception) {
+            Log.e("FNDEBUG", "connect: Exception ${cause.javaClass.simpleName} ${cause.message}", cause)
+            throw cause
         }
     }
 
@@ -536,6 +699,7 @@ class SessionRepository internal constructor(
         const val RELAY_MODE = "relay_mode"
         const val RECENT_SERVER_PREFIX = "recent_server_"
         const val MAX_LOGIN_HISTORY = 5
+        const val FAILURE_RECONNECT_COOLDOWN_MS = 20_000L
         val DEFAULT_RETRY_DELAYS = longArrayOf(1_000, 2_000, 4_000, 8_000, 15_000, 30_000)
     }
 
