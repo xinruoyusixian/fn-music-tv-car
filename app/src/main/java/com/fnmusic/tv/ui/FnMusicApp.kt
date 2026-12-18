@@ -228,6 +228,9 @@ internal fun LoginScreen(
     var hasSavedPassword by remember(selectedDraft?.profileId) {
         mutableStateOf(selectedDraft?.hasSavedPassword == true)
     }
+    // 已保存密码时用圆点 placeholder 提示"密码已记住"：灰色圆点不参与编辑，用户可直接点登录
+    // （提交靠 passwordEdited 走 onHistoryLogin 复用已存凭据），想改密码直接输入即可，无逐字符编辑问题。
+    val passwordMask = "••••••••"
     var passwordVisible by remember { mutableStateOf(false) }
     var showServerHistory by remember { mutableStateOf(false) }
     var submitting by remember { mutableStateOf(false) }
@@ -353,7 +356,7 @@ internal fun LoginScreen(
                         hasSavedPassword = false
                     },
                     label = "密码",
-                    placeholder = "已保存密码".takeIf { hasSavedPassword },
+                    placeholder = passwordMask.takeIf { hasSavedPassword },
                     modifier = Modifier.weight(1f),
                     upFocus = usernameFocus,
                     downFocus = rememberFocus,
@@ -437,11 +440,10 @@ internal fun LoginScreen(
                         else -> password.toCharArray()
                     }
                     val submittedAccessCode = accessCode.toCharArray()
-                    password = ""
-                    passwordEdited = false
-                    accessCode = ""
+                    // 登录成功前保留用户输入：手动输入的密码/安全码失败后不清空，方便直接重试；
+                    // 登录成功后 LoginScreen 卸载，状态自然清除。复用已存凭据时这些值本就是空。
                     scope.launch {
-                        runCatching {
+                        val ok = runCatching {
                             if (savedProfileId != null) {
                                 submittedPassword.fill('\u0000')
                                 onHistoryLogin(savedProfileId, submittedAccessCode, rememberLogin)
@@ -450,6 +452,12 @@ internal fun LoginScreen(
                             }
                         }
                             .onFailure { error = (it as? AppException)?.error ?: AppError.Unknown() }
+                            .isSuccess
+                        if (ok) {
+                            password = ""
+                            passwordEdited = false
+                            accessCode = ""
+                        }
                         submitting = false
                     }
                 },
@@ -495,7 +503,9 @@ internal fun LoginScreen(
                                 password = ""
                                 passwordEdited = false
                                 selectedProfileId = draft.profileId
-                                hasSavedPassword = draft.hasSavedPassword
+                                // 从历史直接登录不回显密码：失败时密码框保持空，让用户手动输入，
+                                // 避免切到别的账号后显示旧账号的密码掩码。
+                                hasSavedPassword = false
                                 showServerHistory = false
                                 submitting = true
                                 loginAttempted = true

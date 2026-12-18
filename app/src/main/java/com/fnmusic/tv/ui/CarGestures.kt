@@ -20,6 +20,13 @@ import kotlin.math.abs
 val CarSafeStart = 80.dp
 
 /**
+ * 车机顶部原生状态栏安全留白。
+ * 车机调试实测：状态栏 mContentFrame=Rect(0,0-1920,80)，即顶部 80px（density 1.0 = 80dp）。
+ * 顶部三屏切换栏必须下移到该高度之下，否则被状态栏遮挡、点不到。取 80dp + 8dp 呼吸间距。
+ */
+val CarSafeTop = 88.dp
+
+/**
  * 车机设备标志：由 MainActivity 根据 density/分辨率识别后提供。
  * 仅车机启用滑动导航，平板/手机保持原有点击交互不受影响。
  */

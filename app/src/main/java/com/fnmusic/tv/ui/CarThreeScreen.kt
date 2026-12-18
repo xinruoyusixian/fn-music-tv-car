@@ -64,6 +64,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Popup
+import androidx.compose.ui.window.PopupProperties
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.fnmusic.tv.AuthenticatedAppDependencies
 import com.fnmusic.tv.CarUiPreferences
@@ -90,27 +92,30 @@ private val PageLabels = listOf("正在播放", "全部歌曲", "我的")
 
 @Composable
 internal fun ThreePageChrome(currentPage: Int, onSelect: (Int) -> Unit) {
-    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
+    // 车机：三页指示器放在屏幕最底部（当前页高亮、点击/左右箭头切换），不再浮在顶部。
+    // 顶部状态栏会挡住原顶部切换栏，且播放页歌词/全部歌曲页搜索框都在顶部，移到底部不挡内容。
+    // 各页面现有内容布局不动；指示器做得扁一点，避开播放页控制按钮区（y≈648~686）。
+    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.BottomCenter) {
         Row(
             Modifier
-                .padding(top = 10.dp)
-                .height(40.dp)
-                .background(Color(0xCC101214), RoundedCornerShape(20.dp))
-                .padding(horizontal = 6.dp),
+                .padding(bottom = 4.dp)
+                .height(32.dp)
+                .background(Color(0xCC101214), RoundedCornerShape(16.dp))
+                .padding(horizontal = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            ChromeArrow(label = "‹", enabled = currentPage > 0) {
+            ChromeArrow(label = "‹", enabled = currentPage > 0, compact = true) {
                 onSelect((currentPage - 1).coerceAtLeast(0))
             }
             PageLabels.forEachIndexed { index, label ->
                 val selected = index == currentPage
                 Box(
                     Modifier
-                        .size(width = 104.dp, height = 34.dp)
-                        .clip(RoundedCornerShape(17.dp))
+                        .size(width = 96.dp, height = 26.dp)
+                        .clip(RoundedCornerShape(13.dp))
                         .background(
                             if (selected) FnColors.Coral.copy(alpha = 0.9f) else Color.Transparent,
-                            RoundedCornerShape(17.dp),
+                            RoundedCornerShape(13.dp),
                         )
                         .clickable { onSelect(index) }
                         .semantics { contentDescription = label },
@@ -119,13 +124,13 @@ internal fun ThreePageChrome(currentPage: Int, onSelect: (Int) -> Unit) {
                     Text(
                         label,
                         color = if (selected) FnColors.Background else FnColors.Muted,
-                        fontSize = 14.sp,
+                        fontSize = 13.sp,
                         fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
                         maxLines = 1,
                     )
                 }
             }
-            ChromeArrow(label = "›", enabled = currentPage < 2) {
+            ChromeArrow(label = "›", enabled = currentPage < 2, compact = true) {
                 onSelect((currentPage + 1).coerceAtMost(2))
             }
         }
@@ -133,17 +138,18 @@ internal fun ThreePageChrome(currentPage: Int, onSelect: (Int) -> Unit) {
 }
 
 @Composable
-private fun ChromeArrow(label: String, enabled: Boolean, onClick: () -> Unit) {
+private fun ChromeArrow(label: String, enabled: Boolean, compact: Boolean = false, onClick: () -> Unit) {
     val color = if (enabled) FnColors.Text else FnColors.Muted.copy(alpha = 0.4f)
+    val boxSize = if (compact) 26.dp else 40.dp
     Box(
         Modifier
-            .size(40.dp)
+            .size(boxSize)
             .clip(CircleShape)
             .clickable(enabled = enabled, onClick = onClick)
             .semantics { contentDescription = if (label == "‹") "上一屏" else "下一屏" },
         contentAlignment = Alignment.Center,
     ) {
-        Text(label, color = color, fontSize = 28.sp, fontWeight = FontWeight.Bold)
+        Text(label, color = color, fontSize = if (compact) 20.sp else 28.sp, fontWeight = FontWeight.Bold)
     }
 }
 
@@ -425,6 +431,25 @@ internal fun NowPlayingScreen(
                     emphasized = false,
                     onClick = { queueVisible = !queueVisible },
                 )
+                // 网络/连接模式按钮：从右上角（被状态栏遮挡）移到控制按钮行末尾。
+                Spacer(Modifier.width(16.dp))
+                ConnectionModeChip(
+                    mode = connectionMode,
+                    menuVisible = modeMenuVisible,
+                    switching = modeSwitching,
+                    onToggleMenu = { modeMenuVisible = !modeMenuVisible },
+                    onSelectMode = { target ->
+                        modeMenuVisible = false
+                        if (target == connectionMode || modeSwitching) return@ConnectionModeChip
+                        modeSwitching = true
+                        scope.launch {
+                            val ok = container.authenticatedActions.switchConnectionMode(target)
+                            modeToast = if (ok) "已切换到${target.label}" else "当前网络无法使用${target.label}"
+                            modeSwitching = false
+                        }
+                    },
+                    menuAbove = true,
+                )
             }
             actionError?.let {
                 Spacer(Modifier.height(6.dp))
@@ -508,24 +533,7 @@ internal fun NowPlayingScreen(
             }
         }
 
-        // 右上角：当前连接模式（局域网 / P2P / 中继），点击可手动切换。
-        ConnectionModeChip(
-            mode = connectionMode,
-            menuVisible = modeMenuVisible,
-            switching = modeSwitching,
-            onToggleMenu = { modeMenuVisible = !modeMenuVisible },
-            onSelectMode = { target ->
-                modeMenuVisible = false
-                if (target == connectionMode || modeSwitching) return@ConnectionModeChip
-                modeSwitching = true
-                scope.launch {
-                    val ok = container.authenticatedActions.switchConnectionMode(target)
-                    modeToast = if (ok) "已切换到${target.label}" else "当前网络无法使用${target.label}"
-                    modeSwitching = false
-                }
-            },
-            modifier = Modifier.align(Alignment.TopEnd).padding(end = 30.dp, top = 16.dp),
-        )
+        // 连接模式按钮已移到下方控制按钮行（原右上角位置被状态栏遮挡）。
 
         modeToast?.let { msg ->
             LaunchedEffect(msg) {
@@ -554,19 +562,23 @@ private fun ConnectionModeChip(
     onToggleMenu: () -> Unit,
     onSelectMode: (ConnectionMode) -> Unit,
     modifier: Modifier = Modifier,
+    menuAbove: Boolean = false,
 ) {
     val chipColor = when (mode) {
         ConnectionMode.LAN -> Color(0xFF3B8C6E)
         ConnectionMode.P2P -> Color(0xFF3B6FA8)
         ConnectionMode.RELAY -> Color(0xFFB4762E)
     }
-    Column(modifier, horizontalAlignment = Alignment.End) {
+    // 菜单必须用 Popup 独立浮层渲染：控制按钮行是固定 height(76.dp) 的 Row，
+    // 若把菜单塞进行内 Column，展开时会撑高整行 → Row 重新居中 → 按钮跳位、菜单被挤歪。
+    // Popup 锚定在 chip 上方，不占行内高度，按钮位置始终固定。
+    Box(modifier) {
         Box(
             Modifier
                 .clip(RoundedCornerShape(16.dp))
                 .background(Color(0xD0101214))
                 .clickable(onClick = onToggleMenu)
-                .padding(horizontal = 14.dp, vertical = 8.dp)
+                .padding(horizontal = 12.dp, vertical = 8.dp)
                 .semantics { contentDescription = "连接模式：${mode.label}" },
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -580,31 +592,37 @@ private fun ConnectionModeChip(
                 )
             }
         }
-        AnimatedVisibility(visible = menuVisible) {
-            Column(
-                Modifier
-                    .padding(top = 6.dp)
-                    .clip(RoundedCornerShape(14.dp))
-                    .background(Color(0xF0101214))
-                    .padding(6.dp),
-                verticalArrangement = Arrangement.spacedBy(2.dp),
+        if (menuVisible) {
+            Popup(
+                alignment = if (menuAbove) Alignment.BottomEnd else Alignment.TopEnd,
+                properties = PopupProperties(focusable = true, dismissOnClickOutside = true),
+                onDismissRequest = onToggleMenu,
             ) {
-                ConnectionMode.entries.forEach { option ->
-                    val selected = option == mode
-                    Box(
-                        Modifier
-                            .width(110.dp)
-                            .clip(RoundedCornerShape(10.dp))
-                            .background(if (selected) FnColors.Coral.copy(alpha = 0.25f) else Color.Transparent)
-                            .clickable { onSelectMode(option) }
-                            .padding(horizontal = 12.dp, vertical = 9.dp),
-                    ) {
-                        Text(
-                            option.label,
-                            color = if (selected) FnColors.Coral else FnColors.Text,
-                            fontSize = 14.sp,
-                            maxLines = 1,
-                        )
+                Column(
+                    Modifier
+                        .padding(bottom = if (menuAbove) 8.dp else 0.dp, top = if (menuAbove) 0.dp else 8.dp)
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(Color(0xF0101214))
+                        .padding(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
+                    ConnectionMode.entries.forEach { option ->
+                        val selected = option == mode
+                        Box(
+                            Modifier
+                                .width(110.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(if (selected) FnColors.Coral.copy(alpha = 0.25f) else Color.Transparent)
+                                .clickable { onSelectMode(option) }
+                                .padding(horizontal = 12.dp, vertical = 9.dp),
+                        ) {
+                            Text(
+                                option.label,
+                                color = if (selected) FnColors.Coral else FnColors.Text,
+                                fontSize = 14.sp,
+                                maxLines = 1,
+                            )
+                        }
                     }
                 }
             }
