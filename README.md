@@ -173,6 +173,8 @@ app/build/outputs/apk/sideload/debug/
   :app:lintStoreDebug
 ```
 
+> 车机适配开发者请阅读 **[车机开发注意事项与踩坑手册](docs/CAR_DEV_NOTES.md)**：涵盖编译凭据铁律、车机/平板模拟规格、屏幕 scale 与切屏适配、布局安全区、FNID/DNS 排错、预缓存与发布流程等实战经验。
+
 ## 项目结构
 
 ```text
